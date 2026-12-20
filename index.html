@@ -273,7 +273,8 @@ function toTrack(t) {
     artist: (t.artists && t.artists[0] && t.artists[0].name) || '',
     syear: parseInt((al.release_date || '').slice(0, 4)) || null,
     isrc: (t.external_ids && t.external_ids.isrc) || null,
-    img: (imgs[1] || imgs[0] || {}).url || null
+    img: (imgs[1] || imgs[0] || {}).url || null,
+    dur: t.duration_ms || null
   };
 }
 async function loadPlaylistTracks(id) {
@@ -477,7 +478,47 @@ function pauseClip() { if (clipEnd) { clipLeft = Math.max(0, clipEnd - Date.now(
 function resumeClip() { if (clipLeft != null && clipLeft > 0) startClip(clipLeft); }
 async function clipDone() {
   clipEnd = null; clipLeft = 0; timeUp = true; playing = false; updatePlayUI();
+  await hush();
+}
+/* iPhone puts Spotify to sleep a few seconds after it is paused in the background.
+   So instead of pausing we play a silent track (John Cage's 4'33") on repeat: Spotify stays awake. */
+let silentUri = LS.get('hy_silent', null);
+async function getSilentUri() {
+  if (silentUri) return silentUri;
+  try {
+    const j = await api(`/search?type=track&limit=10&q=${encodeURIComponent('4\'33" John Cage')}`);
+    const t = ((j && j.tracks && j.tracks.items) || []).find(t => t && (t.artists || []).some(a => /cage/i.test(a.name)) && t.duration_ms > 200000);
+    if (t) { silentUri = t.uri; LS.set('hy_silent', silentUri); }
+  } catch (e) {}
+  return silentUri;
+}
+function devAmp() { const st = getSetup(); return st.deviceId ? '&device_id=' + encodeURIComponent(st.deviceId) : ''; }
+async function hush() {
+  const u = await getSilentUri();
+  if (u) {
+    try {
+      await api('/me/player/play' + devQS(), { method: 'PUT', body: JSON.stringify({ uris: [u], position_ms: 0 }) });
+      api('/me/player/repeat?state=track' + devAmp(), { method: 'PUT' }).catch(() => {});
+      return;
+    } catch (e) {}
+  }
   try { await api('/me/player/pause' + devQS(), { method: 'PUT' }); } catch (e) {}
+}
+let songPos = 0, songStartAt = 0;
+function curPos() { return playing ? songPos + (Date.now() - songStartAt) : songPos; }
+async function playSong(posMs) {
+  const body = JSON.stringify({ uris: [S.cur.track.uri], position_ms: posMs });
+  try { await api('/me/player/play' + devQS(), { method: 'PUT', body }); }
+  catch (e) {
+    // the device fell asleep: wake it with a transfer and try once more
+    const st = getSetup();
+    if (e.message === 'nologin' || !st.deviceId) throw e;
+    await api('/me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [st.deviceId], play: false }) });
+    await sleep(800);
+    await api('/me/player/play' + devQS(), { method: 'PUT', body });
+  }
+  api('/me/player/repeat?state=off' + devAmp(), { method: 'PUT' }).catch(() => {});
+  songPos = posMs; songStartAt = Date.now(); playing = true; playedOnce = true;
 }
 function fmt(ms) { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
 setInterval(() => {
@@ -516,23 +557,15 @@ async function playCurrent() {
   if (!S || !S.cur) return;
   try {
     await ensureBrowserDevice();
-    const body = JSON.stringify({ uris: [S.cur.track.uri], position_ms: 0 });
-    try { await api('/me/player/play' + devQS(), { method: 'PUT', body }); }
-    catch (e) {
-      // the device fell asleep (e.g. Spotify in the background): wake it with a transfer and try once more
-      const st = getSetup();
-      if (e.message === 'nologin' || !st.deviceId) throw e;
-      await api('/me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [st.deviceId], play: false }) });
-      await sleep(800);
-      await api('/me/player/play' + devQS(), { method: 'PUT', body });
-    }
-    playing = true; playedOnce = true;
-    clipTotal = (getSetup().clip || 0) * 1000; startClip(clipTotal);
+    await playSong(0);
+    const clip = getSetup().clip || 0;
+    clipTotal = clip ? clip * 1000 : (S.cur.track.dur || 0);
+    startClip(clipTotal);
     updatePlayUI();
   } catch (e) {
     if (e.message === 'nologin') return handleErr(e);
     playing = false; updatePlayUI();
-    toast(IS_MOBILE ? 'No suena: abre Spotify en el móvil un momento y vuelve, o elige otro dispositivo.' : 'No se pudo reproducir (' + e.message + '). Elige dónde suena.', 6000);
+    toast(IS_MOBILE_EARLY() ? 'No suena: abre Spotify en el móvil un momento y vuelve, o elige otro dispositivo.' : 'No se pudo reproducir (' + e.message + '). Elige dónde suena.', 6000);
     openDevices();
   }
 }
@@ -540,14 +573,15 @@ async function togglePlay() {
   if (!playedOnce || timeUp) return playCurrent();
   try {
     await ensureBrowserDevice();
-    if (playing) { await api('/me/player/pause' + devQS(), { method: 'PUT' }); playing = false; pauseClip(); }
-    else { await api('/me/player/play' + devQS(), { method: 'PUT' }); playing = true; resumeClip(); }
+    if (playing) { songPos = curPos(); playing = false; pauseClip(); updatePlayUI(); await hush(); }
+    else { await playSong(songPos); resumeClip(); }
     updatePlayUI();
   } catch (e) { handleErr(e); }
 }
 function updatePlayUI() {
   const d = $('disc'); if (d) d.classList.toggle('spin', playing);
   const b = $('pp'); if (b) b.textContent = playing ? '⏸ Pausa' : '▶︎ Play';
+  sync();
 }
 let devList = [];
 (function () { const st = getSetup(); if (IS_MOBILE_EARLY() && (st.deviceKind === 'browser' || st.deviceName === 'Hitster casa')) { st.deviceId = null; st.deviceName = null; st.deviceKind = null; saveSetup(st); } })();
@@ -594,7 +628,7 @@ async function openDevices(auto) {
 let S = LS.get('hy_game', null);
 let screen = S ? 'game' : 'setup';
 let viewIdx = null;
-function save() { LS.set('hy_game', S); }
+function save() { if (ROLE === 'guest') return; LS.set('hy_game', S); sync(); }
 function addHist(id) { const h = LS.get('hy_hist', []); h.push(id); LS.set('hy_hist', h.slice(-3000)); }
 function inTimelines(id) { return S.players.some(p => p.cards.some(c => c.id === id)); }
 function drawTrack() {
@@ -640,7 +674,8 @@ async function startGame(mode) {
     if (deck0.length < 8) { screen = 'setup'; render(); return toast('Hay muy pocas canciones para jugar', 5000); }
     const hist = new Set(LS.get('hy_hist', []));
     const deck = shuffle(deck0).sort((a, b) => (hist.has(a.id) ? 1 : 0) - (hist.has(b.id) ? 1 : 0));
-    S = { phase: 'turn', players: st.names.map(n => ({ name: n || 'Jugador', cards: [], tokens: st.tokens })), active: Math.floor(Math.random() * 2), target: st.target, deck, pos: 0, cur: null, winner: null };
+    const room = S && S.room;
+    S = { room, phase: 'turn', players: st.names.map(n => ({ name: n || 'Jugador', cards: [], tokens: st.tokens })), active: Math.floor(Math.random() * 2), target: st.target, deck, pos: 0, cur: null, winner: null };
     // starting cards: prefer songs whose year is already verified
     for (const pl of S.players) {
       const i = S.deck.findIndex((t, k) => k >= S.pos && playableRec(t));
@@ -708,7 +743,7 @@ const A = {
     const c = S.cur, O = S.players[1 - S.active];
     if (c.stealing) {
       if (g === c.gap) return toast('Para robar tiene que ser otro hueco');
-      c.steal = { gap: g }; c.stealing = false; O.tokens--;
+      c.steal = { gap: g }; c.stealing = false;
     } else {
       if (c.steal && g === c.steal.gap) return toast('Ese hueco lo ha cogido el que roba');
       c.gap = g;
@@ -718,13 +753,15 @@ const A = {
   steal() {
     if (!S || S.phase !== 'turn') return;
     const c = S.cur, O = S.players[1 - S.active];
-    if (c.steal) { c.steal = null; O.tokens++; }
+    if (c.steal) c.steal = null;
     else if (c.stealing) c.stealing = false;
     else { if (O.tokens < 1) return toast(`${O.name} no tiene fichas`); c.stealing = true; viewIdx = null; }
     save(); render();
   },
   async reveal() {
-    const c = S.cur; if (c.gap == null || c.stealing) return;
+    const c = S.cur; if (!S || S.phase !== 'turn') return;
+    if (c.stealing) c.stealing = false;
+    if (c.gap == null && !c.steal) return toast('Primero colocad la canción');
     S.phase = 'reveal';
     let r = yearStore[c.track.id];
     if (!r || (!r.year && r.conf !== 'fuera')) {
@@ -742,8 +779,8 @@ const A = {
     yearStore[c.track.id] = { ...r, name: c.track.name, artists: c.track.artists, year: y, conf: 'manual' }; saveStore();
     c.year = y; c.conf = 'manual'; computeVerdicts(); save(); render();
   },
-  fixYear() {
-    const y = parseInt($('fixY').value); if (!(y >= 1900 && y <= THIS_YEAR + 1)) return toast('Año no válido');
+  fixYear(val) {
+    const y = parseInt(val); if (!(y >= 1900 && y <= THIS_YEAR + 1)) return toast('Año no válido');
     const c = S.cur; const r = yearStore[c.track.id] || {};
     yearStore[c.track.id] = { ...r, name: c.track.name, artists: c.track.artists, year: y, conf: 'manual' }; saveStore();
     c.year = y; c.conf = 'manual'; computeVerdicts(); save(); render(); toast('Año guardado para siempre');
@@ -758,25 +795,34 @@ const A = {
     const card = mkCard(c.track, c.year);
     if (c.res) insertCard(Pa, card);
     else if (c.steal && c.stealRes) insertCard(Po, card);
+    if (c.steal && !c.stealRes) Po.tokens = Math.max(0, Po.tokens - 1);
     if (c.bonus) Pa.tokens = Math.min(Pa.tokens + 1, 5);
     const w = S.players.findIndex(p => p.cards.length >= S.target);
     if (w >= 0) {
       S.phase = 'won'; S.winner = w; save(); render();
-      clearTimeout(clipTimer); clipEnd = null;
-      try { await api('/me/player/pause' + devQS(), { method: 'PUT' }); playing = false; } catch (e) {}
+      clearTimeout(clipTimer); clipEnd = null; playing = false;
+      try { await api('/me/player/pause' + devQS(), { method: 'PUT' }); } catch (e) {}
       return;
     }
     S.active = 1 - a;
     await nextTurn();
   },
-  async skip() { const c = S.cur; if (c.steal) S.players[1 - S.active].tokens++; await nextTurn(); },
+  async skip() { await nextTurn(); },
+  play() { return togglePlay(); },
+  replay() { return playCurrent(); },
+  removeCard(pi, i) { const pl = S.players[pi]; if (!pl || !pl.cards[i]) return; pl.cards.splice(i, 1); save(); render(); },
   cardInfo(pi, i) {
     const pl = S.players[pi], c = pl.cards[i]; if (!c) return;
-    if (confirm(`${cleanTitle(c.name)} — ${c.artists} (${c.year})\n\n¿Quitar esta canción de la línea de ${pl.name}?`)) { pl.cards.splice(i, 1); save(); render(); }
+    if (confirm(`${cleanTitle(c.name)} — ${c.artists} (${c.year})\n\n¿Quitar esta canción de la línea de ${pl.name}?`)) A.removeCard(pi, i);
   },
   view(i) { viewIdx = (i === S.active) ? null : i; render(); },
   menu() {
+    if (ROLE === 'guest') {
+      modal(`<h2 style="margin-top:0">Partida online</h2><p class="muted">${onlineBadgeText()}</p><p class="muted">La música suena donde la ha puesto quien comparte la partida. Desde aquí podéis colocar, robar, revelar, darle a play/pausa y pasar de canción.</p><button class="ghost" style="width:100%" onclick="closeModal()">Cerrar</button>`, 'menu');
+      return;
+    }
     modal(`<h2 style="margin-top:0">Partida</h2>
+      <button class="devb" onclick="A.onlineSetup()">📶 Jugar online con otro móvil</button>
       <button class="devb" onclick="closeModal();openDevices()">🔊 Dónde suena la música</button>
       <button class="devb" onclick="closeModal();A.toSetup()">⚙️ Ajustes, listas y años</button>
       <button class="devb" onclick="A.endGame()">🏁 Terminar partida</button>
@@ -809,7 +855,121 @@ const A = {
   }
 };
 
+
+/* ===================== Online (Supabase Realtime) ===================== */
+const HASH = new URLSearchParams(location.hash.slice(1));
+const ROLE = HASH.get('j') ? 'guest' : 'host';
+if (ROLE === 'guest' && HASH.get('u') && HASH.get('k')) LS.set('hy_sb', { url: HASH.get('u'), key: HASH.get('k') });
+let sbClient = null, chan = null, remoteDev = '', shareLinkTxt = '';
+const online = { status: 'off', code: null, guestSeen: 0, lastState: 0 };
+function loadSupabase() {
+  if (window.supabase && window.supabase.createClient) return Promise.resolve();
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2'; s.onload = res; s.onerror = () => rej(new Error('No se pudo cargar Supabase')); document.head.appendChild(s); });
+}
+async function connectRoom(code) {
+  const cfg = LS.get('hy_sb', null); if (!cfg) throw new Error('Falta la configuración de Supabase');
+  await loadSupabase();
+  if (!sbClient) sbClient = window.supabase.createClient(cfg.url, cfg.key);
+  if (chan) { try { await sbClient.removeChannel(chan); } catch (e) {} }
+  online.code = code; online.status = 'connecting'; updateOnlineBadge();
+  chan = sbClient.channel('hitster-' + code, { config: { broadcast: { self: false } } });
+  chan.on('broadcast', { event: 'state' }, ({ payload }) => { if (ROLE === 'guest') applyRemote(payload); })
+    .on('broadcast', { event: 'act' }, ({ payload }) => { if (ROLE === 'host') runRemoteAct(payload); })
+    .on('broadcast', { event: 'hello' }, () => { if (ROLE === 'host') { online.guestSeen = Date.now(); syncNow(); updateOnlineBadge(); } })
+    .subscribe(st => {
+      if (st === 'SUBSCRIBED') { online.status = 'on'; if (ROLE === 'guest') sendHello(); else syncNow(); }
+      else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT' || st === 'CLOSED') online.status = 'error';
+      updateOnlineBadge();
+    });
+}
+function sendHello() { if (chan && online.status === 'on') chan.send({ type: 'broadcast', event: 'hello', payload: { t: Date.now() } }); }
+setInterval(() => {
+  if (ROLE === 'guest' && online.status === 'on') sendHello();
+  if (online.status === 'error' && online.code) connectRoom(online.code).catch(() => {});
+  updateOnlineBadge();
+}, 15000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && online.code) { if (ROLE === 'guest') sendHello(); else syncNow(); } });
+function onlineBadgeText() {
+  if (!online.code) return '';
+  if (ROLE === 'guest') return online.status === 'on' ? (online.lastState ? '📶 Conectado a la partida' : '📶 Conectado, esperando la partida…') : '📶 Conectando…';
+  if (online.status !== 'on') return '📶 Online: conectando…';
+  return Date.now() - online.guestSeen < 45000 ? '📶 Online: el otro móvil está conectado' : '📶 Online: esperando al otro móvil';
+}
+function updateOnlineBadge() { const el = $('onl'); if (el) el.textContent = onlineBadgeText(); }
+function slimState() { if (!S) return null; const { deck, ...rest } = S; return rest; }
+function clipSnap() { return { rem: clipEnd ? clipEnd - Date.now() : clipLeft, total: clipTotal, timeUp, playing }; }
+let syncT;
+function sync() { if (ROLE !== 'host' || !chan || online.status !== 'on') return; clearTimeout(syncT); syncT = setTimeout(syncNow, 80); }
+function syncNow() {
+  if (ROLE !== 'host' || !chan || online.status !== 'on') return;
+  try { chan.send({ type: 'broadcast', event: 'state', payload: { S: slimState(), clip: clipSnap(), dev: getSetup().deviceName || '' } }); } catch (e) {}
+}
+function applyRemote(p) {
+  online.lastState = Date.now();
+  const prevTrack = S && S.cur && S.cur.track && S.cur.track.id;
+  S = p.S; remoteDev = p.dev || '';
+  if (S && S.cur && S.cur.track && S.cur.track.id !== prevTrack) viewIdx = null;
+  const k = p.clip || {};
+  clipTotal = k.total || 0; timeUp = !!k.timeUp; playing = !!k.playing;
+  if (playing && k.rem != null) { clipEnd = Date.now() + k.rem; clipLeft = null; } else { clipEnd = null; clipLeft = k.rem ?? null; }
+  if (!S || S.phase !== 'reveal') { if (modalKind === 'reveal') closeModal(); }
+  render();
+}
+const REMOTE_ACTS = ['gap', 'steal', 'reveal', 'setRes', 'setStealRes', 'bonus', 'confirm', 'pickYear', 'fixYear', 'skip', 'play', 'replay', 'removeCard'];
+function runRemoteAct(p) {
+  if (!p || !REMOTE_ACTS.includes(p.name) || !S) return;
+  try { const r = A[p.name](...(p.args || [])); if (r && r.catch) r.catch(handleErr); } catch (e) { handleErr(e); }
+}
+function renderGuest() {
+  if (!S) {
+    app.innerHTML = `<div class="wrap hero"><div class="logo">HITSTER<span>CASA</span></div><div class="disc spin"></div><p>${online.status === 'on' ? 'Conectado. Esperando a que empiece la partida en el otro móvil…' : 'Conectando con la partida…'}</p><p class="muted">Si tarda, pide que abran la partida en el otro móvil.</p></div>`;
+    return;
+  }
+  if (S.phase === 'won') return renderWon();
+  return renderGame();
+}
+
 /* ===================== Render ===================== */
+Object.assign(A, {
+  async onlineSetup() {
+    const cfg = LS.get('hy_sb', null);
+    if (!cfg) return A.sbForm();
+    if (!S.room) { S.room = Math.random().toString(36).slice(2, 8).toUpperCase(); save(); }
+    try { busy('Conectando…'); await connectRoom(S.room); busy(null); } catch (e) { busy(null); return handleErr(e); }
+    shareLinkTxt = `${location.origin}/#j=${S.room}&u=${encodeURIComponent(cfg.url)}&k=${encodeURIComponent(cfg.key)}`;
+    modal(`<h2 style="margin-top:0">Jugar online</h2>
+      <p class="muted">Manda este enlace al otro jugador. No necesita Spotify: verá la partida en su móvil y podrá colocar, robar, revelar y darle a play. La música sigue sonando donde la tengas puesta tú.</p>
+      <input type="text" readonly value="${esc(shareLinkTxt)}" onclick="this.select()">
+      <div class="row" style="margin-top:10px"><button class="primary" onclick="A.shareLink()">Compartir enlace</button><button class="ghost" onclick="closeModal()">Cerrar</button></div>
+      <p class="muted">Deja esta pantalla abierta y el móvil desbloqueado mientras jugáis: desde aquí se manda la música.</p>
+      <button class="small-link" onclick="A.sbForm()">Cambiar datos de Supabase</button>`, 'menu');
+  },
+  async shareLink() {
+    try { if (navigator.share) { await navigator.share({ title: 'Hitster casa', text: '¡Únete a la partida!', url: shareLinkTxt }); return; } } catch (e) { if (e && e.name === 'AbortError') return; }
+    try { await navigator.clipboard.writeText(shareLinkTxt); toast('Enlace copiado'); } catch (e) { prompt('Copia el enlace:', shareLinkTxt); }
+  },
+  sbForm() {
+    const cfg = LS.get('hy_sb', {}) || {};
+    modal(`<h2 style="margin-top:0">Conexión online</h2>
+      <p class="muted">Usa tu proyecto de Supabase (el de tus otras apps). En Supabase: Project Settings → API (o «Data API» y «API Keys»). Copia la URL del proyecto y la clave anon / publishable (no la secret ni la service_role).</p>
+      <label class="muted">URL del proyecto<input type="text" id="sbu" placeholder="https://xxxx.supabase.co" value="${esc(cfg.url || '')}"></label>
+      <label class="muted" style="display:block;margin-top:8px">Clave anon / publishable<input type="text" id="sbk" placeholder="eyJ… o sb_publishable_…" value="${esc(cfg.key || '')}"></label>
+      <div class="row" style="margin-top:12px"><button class="primary" onclick="A.saveSb($('sbu').value,$('sbk').value)">Guardar</button><button class="ghost" onclick="closeModal()">Cancelar</button></div>`, 'menu');
+  },
+  saveSb(u, k) {
+    u = (u || '').trim().replace(/\/+$/, ''); k = (k || '').trim();
+    if (!/^https:\/\/.+/.test(u)) return toast('La URL tiene que empezar por https://');
+    if (/service_role|sb_secret_/.test(k)) return toast('Esa es la clave secreta: usa la anon / publishable');
+    if (k.length < 20) return toast('Falta la clave');
+    LS.set('hy_sb', { url: u, key: k }); sbClient = null; A.onlineSetup();
+  }
+});
+if (ROLE === 'guest') {
+  for (const n of REMOTE_ACTS) A[n] = (...args) => {
+    if (!chan || online.status !== 'on') return toast('Sin conexión con la partida');
+    chan.send({ type: 'broadcast', event: 'act', payload: { name: n, args } });
+  };
+}
 const app = $('app');
 let myPls = null, plsLoading = false, revTab = 'dudosa', revQ = '';
 let lastScreen = null;
@@ -824,6 +984,7 @@ function render() {
   }
 }
 function renderInner() {
+  if (ROLE === 'guest') return renderGuest();
   if (!LS.get('hy_token', null)) return renderLogin();
   if (screen === 'review') return renderReview();
   if (screen === 'setup' || !S) return renderSetup();
@@ -960,7 +1121,7 @@ function timelineHTML(pi, interactive) {
   return h + '</div>';
 }
 function topHTML() {
-  return `<div class="top">${S.players.map((p, i) => `<div class="pchip c${i} ${i === S.active && S.phase !== 'won' ? 'act' : ''}" onclick="A.view(${i})"><div class="n">${esc(p.name)}</div><div class="s">${p.cards.length}/${S.target} · ${'🎟'.repeat(p.tokens) || '<span class="muted">sin fichas</span>'}</div><div class="bar"><i style="width:${Math.min(100, p.cards.length / S.target * 100)}%"></i></div></div>`).join('')}<button class="menu" onclick="A.menu()">☰</button></div>`;
+  return `<div class="top">${S.players.map((p, i) => `<div class="pchip c${i} ${i === S.active && S.phase !== 'won' ? 'act' : ''}" onclick="A.view(${i})"><div class="n">${esc(p.name)}</div><div class="s">${p.cards.length}/${S.target} · ${'🎟'.repeat(p.tokens) || '<span class="muted">sin fichas</span>'}</div><div class="bar"><i style="width:${Math.min(100, p.cards.length / S.target * 100)}%"></i></div></div>`).join('')}<button class="menu" onclick="A.menu()">☰</button></div><div id="onl" class="muted" style="margin-top:6px;font-size:12.5px">${onlineBadgeText()}</div>`;
 }
 function renderGame() {
   const a = S.active, Pa = S.players[a], Po = S.players[1 - a], c = S.cur, st = getSetup();
@@ -968,9 +1129,9 @@ function renderGame() {
   const A_ = `<b class="c${a}">${esc(Pa.name)}</b>`, O_ = `<b class="c${1 - a}">${esc(Po.name)}</b>`;
   let instr;
   if (c.stealing) instr = `${O_}, elige un hueco en la línea de ${esc(Pa.name)} para robar`;
-  else if (c.gap == null && c.steal) instr = `${O_} ya ha robado 🎟. Turno de ${A_}: ¿dónde va?`;
+  else if (c.gap == null && c.steal) instr = `${O_} se juega una ficha 🎟. Turno de ${A_}: ¿dónde va? (o revelad)`;
   else if (c.gap == null) instr = Pa.cards.length === 1 ? `Turno de ${A_}: ¿antes o después?` : `Turno de ${A_}: ¿dónde va esta canción?`;
-  else if (c.steal) instr = `${O_} intenta robar. ¡A revelar!`;
+  else if (c.steal) instr = `${O_} se juega una ficha 🎟 para robar. ¡A revelar!`;
   else instr = `¿${O_} quiere robar? Si no, revelad.`;
   const tabs = `<div class="tabs">${S.players.map((p, i) => `<button class="${view === i ? 'on' : ''} c${i}" onclick="A.view(${i})">Línea de ${esc(p.name)}</button>`).join('')}</div>`;
   const stealLabel = c.steal ? 'Anular robo' : c.stealing ? 'Cancelar' : `Robar ${esc(Po.name)} 🎟${Po.tokens}`;
@@ -979,9 +1140,9 @@ function renderGame() {
     <div class="player">
       <div id="disc" class="disc ${playing ? 'spin' : ''}"></div>
       <div style="flex:1;min-width:0">
-        <div class="ctrls"><button id="pp" onclick="togglePlay()">${playing ? '⏸ Pausa' : '▶︎ Play'}</button><button onclick="playCurrent()" title="Desde el principio">⟲</button><button onclick="A.skip()" title="Otra canción">⏭</button></div>
+        <div class="ctrls"><button id="pp" onclick="A.play()">${playing ? '⏸ Pausa' : '▶︎ Play'}</button><button onclick="A.replay()" title="Desde el principio">⟲</button><button onclick="A.skip()" title="Otra canción">⏭</button></div>
         <div class="clk" id="clk"></div><div class="cbar"><i id="cbar"></i></div>
-        <div class="dev" onclick="openDevices()">🔊 ${esc(st.deviceName || 'Elegir dónde suena')}</div>
+        <div class="dev" ${ROLE === 'host' ? 'onclick="openDevices()"' : ''}>🔊 ${esc(ROLE === 'host' ? (st.deviceName || 'Elegir dónde suena') : (remoteDev || 'En el móvil de quien comparte'))}</div>
       </div>
     </div>
     <div class="instr">${view === a ? instr : `Viendo la línea de <b class="c${view}">${esc(S.players[view].name)}</b>`}</div>
@@ -990,7 +1151,7 @@ function renderGame() {
   </div>
   <div class="foot"><div class="in">
     <button onclick="A.steal()" ${S.phase !== 'turn' || (!c.steal && !c.stealing && Po.tokens < 1) ? 'disabled' : ''} style="color:var(--p${1 - a})">${stealLabel}</button>
-    <button class="primary" onclick="A.reveal()" ${c.gap == null || c.stealing ? 'disabled' : ''}>Revelar</button>
+    <button class="primary" onclick="A.reveal()" ${S.phase !== 'turn' || (c.gap == null && !c.steal) ? 'disabled' : ''}>Revelar</button>
   </div></div>`;
   if (S.phase === 'reveal') renderReveal(); else if (modalKind === 'reveal') closeModal();
 }
@@ -1006,8 +1167,9 @@ function renderReveal() {
   else src = 'Sin año: ponlo abajo';
   let outcome;
   if (c.res) outcome = `🎉 Va a la línea de <span class="c${a}">${esc(Pa.name)}</span>`;
-  else if (c.steal && c.stealRes) outcome = `🦝 ¡<span class="c${1 - a}">${esc(Po.name)}</span> la roba!`;
+  else if (c.steal && c.stealRes) outcome = `🦝 ¡<span class="c${1 - a}">${esc(Po.name)}</span> la roba y conserva su ficha!`;
   else outcome = '🗑 Nadie se la queda';
+  if (c.steal && !c.stealRes) outcome += `<div style="font-weight:600;margin-top:4px">🎟 <span class="c${1 - a}">${esc(Po.name)}</span> pierde una ficha</div>`;
   modal(`<div class="rev">
     ${t.img ? `<img src="${esc(t.img)}" alt="">` : ''}
     <div class="ryear">${c.year ?? '¿?'}</div>
@@ -1015,7 +1177,7 @@ function renderReveal() {
     <div class="rartist">${esc(t.artists)}</div>
     <div class="muted" style="margin-top:6px">${esc(src)}</div>
     ${c.conf === 'dudosa' ? (() => { const ys = [...new Set((c.votes || []).map(v => v.y))].sort((x, y) => x - y); return `<div class="outcome" style="font-weight:600"><span class="bdg dud">Dudosa</span> Las fuentes no coinciden.${ys.length > 1 ? ` ¿Cuál es?<div class="rvb" style="justify-content:center;margin-top:8px">${ys.map(y => `<button class="small ${y === c.year ? 'on' : ''}" onclick="A.pickYear(${y})">${y}</button>`).join('')}</div>` : ' Si sabes el año, corrígelo abajo.'}</div>`; })() : ''}
-    <details ${c.year == null ? 'open' : ''}><summary>Corregir año</summary><div class="row" style="margin-top:8px"><input type="number" id="fixY" value="${c.year ?? ''}" placeholder="Año"><button style="flex:none" onclick="A.fixYear()">Guardar</button></div></details>
+    <details ${c.year == null ? 'open' : ''}><summary>Corregir año</summary><div class="row" style="margin-top:8px"><input type="number" id="fixY" value="${c.year ?? ''}" placeholder="Año"><button style="flex:none" onclick="A.fixYear($('fixY').value)">Guardar</button></div></details>
     ${verdHTML(Pa.name, 'c' + a, c.res, 'A.setRes')}
     ${c.steal ? verdHTML(Po.name + ' (robo)', 'c' + (1 - a), c.stealRes, 'A.setStealRes') : ''}
     <label class="bonus"><input type="checkbox" ${c.bonus ? 'checked' : ''} onchange="A.bonus(this.checked)"> +1 ficha para ${esc(Pa.name)} (acertó título y artista)</label>
@@ -1029,16 +1191,24 @@ function renderWon() {
   app.innerHTML = `<div class="wrap">
     ${topHTML()}
     <div class="win"><div class="t">🏆</div><div class="w c${S.winner}">¡Gana ${esc(w.name)}!</div></div>
-    <button class="primary big" onclick="startGame()">Revancha</button>
+    ${ROLE === 'host' ? `<button class="primary big" onclick="startGame()">Revancha</button>
     <div style="height:8px"></div>
-    <button class="big" onclick="A.toSetup()">Cambiar listas o ajustes</button>
+    <button class="big" onclick="A.toSetup()">Cambiar listas o ajustes</button>` : '<p class="muted" style="text-align:center">Esperando a que empiece otra partida…</p>'}
     ${S.players.map((p, i) => `<h2 class="c${i}">Línea de ${esc(p.name)}</h2>${timelineHTML(i, false)}`).join('')}
   </div>`;
 }
 
 /* ===================== Boot ===================== */
 if (S && S.phase === 'reveal' && S.cur && (S.cur.loading || S.cur.loadingYear)) { S.phase = 'turn'; S.cur.loading = false; save(); }
-(async () => { await handleRedirect(); render(); })();
+(async () => {
+  if (ROLE === 'guest') {
+    S = null; screen = 'game'; render();
+    connectRoom(HASH.get('j')).catch(e => { toast(e.message, 6000); });
+    return;
+  }
+  await handleRedirect(); render();
+  if (S && S.room && LS.get('hy_sb', null)) connectRoom(S.room).catch(() => {});
+})();
 </script>
 </body>
 </html>
