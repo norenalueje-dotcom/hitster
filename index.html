@@ -509,21 +509,30 @@ function useBrowserPlayer() {
 function devQS() { const st = getSetup(); return st.deviceId ? '?device_id=' + encodeURIComponent(st.deviceId) : ''; }
 async function ensureBrowserDevice() {
   const st = getSetup();
-  if (st.deviceKind === 'browser' && !sdkPlayer) { const id = await useBrowserPlayer(); st.deviceId = id; saveSetup(st); }
+  if (st.deviceKind === 'browser' && !sdkPlayer && !IS_MOBILE_EARLY()) { const id = await useBrowserPlayer(); st.deviceId = id; saveSetup(st); }
   if (sdkPlayer && sdkPlayer.activateElement) { try { sdkPlayer.activateElement(); } catch (e) {} }
 }
 async function playCurrent() {
   if (!S || !S.cur) return;
   try {
     await ensureBrowserDevice();
-    await api('/me/player/play' + devQS(), { method: 'PUT', body: JSON.stringify({ uris: [S.cur.track.uri], position_ms: 0 }) });
+    const body = JSON.stringify({ uris: [S.cur.track.uri], position_ms: 0 });
+    try { await api('/me/player/play' + devQS(), { method: 'PUT', body }); }
+    catch (e) {
+      // the device fell asleep (e.g. Spotify in the background): wake it with a transfer and try once more
+      const st = getSetup();
+      if (e.message === 'nologin' || !st.deviceId) throw e;
+      await api('/me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [st.deviceId], play: false }) });
+      await sleep(800);
+      await api('/me/player/play' + devQS(), { method: 'PUT', body });
+    }
     playing = true; playedOnce = true;
     clipTotal = (getSetup().clip || 0) * 1000; startClip(clipTotal);
     updatePlayUI();
   } catch (e) {
     if (e.message === 'nologin') return handleErr(e);
     playing = false; updatePlayUI();
-    toast('No se pudo reproducir (' + e.message + '). Elige dónde suena.', 5000);
+    toast(IS_MOBILE ? 'No suena: abre Spotify en el móvil un momento y vuelve, o elige otro dispositivo.' : 'No se pudo reproducir (' + e.message + '). Elige dónde suena.', 6000);
     openDevices();
   }
 }
@@ -541,20 +550,43 @@ function updatePlayUI() {
   const b = $('pp'); if (b) b.textContent = playing ? '⏸ Pausa' : '▶︎ Play';
 }
 let devList = [];
-async function openDevices() {
+(function () { const st = getSetup(); if (IS_MOBILE_EARLY() && (st.deviceKind === 'browser' || st.deviceName === 'Hitster casa')) { st.deviceId = null; st.deviceName = null; st.deviceKind = null; saveSetup(st); } })();
+function IS_MOBILE_EARLY() { return /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform)); }
+const IS_MOBILE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
+function openSpotifyApp() {
+  devWaiting = true;
+  location.href = 'spotify:';
+}
+let devWaiting = false;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && (devWaiting || modalKind === 'devices')) { devWaiting = false; setTimeout(() => openDevices(true), 600); }
+});
+async function openDevices(auto) {
   const st = getSetup();
   modal(`<h2 style="margin-top:0">¿Dónde suena la música?</h2>
     <div id="devlist" class="muted">Buscando dispositivos…</div>
-    <button class="devb ${st.deviceKind === 'browser' ? 'on' : ''}" onclick="A.browserDev()">💻 Este navegador <span class="muted">(solo en ordenador)</span></button>
-    <p class="muted">Si no ves tu altavoz, tele o móvil: abre Spotify en él, pon cualquier canción un segundo y pulsa Actualizar.</p>
-    <p class="muted">Ojo: si suena en la app de Spotify de este mismo móvil, la pantalla de bloqueo y las notificaciones enseñan el título.</p>
+    ${IS_MOBILE ? '' : `<button class="devb ${st.deviceKind === 'browser' ? 'on' : ''}" onclick="A.browserDev()">💻 Este navegador</button>`}
+    <div class="box" style="margin-top:12px">
+      <b>📱 En este móvil</b>
+      <p class="muted" style="margin:6px 0 10px">Abre Spotify, pon cualquier canción un segundo y vuelve aquí: el móvil aparecerá arriba. No cierres Spotify (déjalo en segundo plano).</p>
+      <button class="primary" style="width:100%" onclick="openSpotifyApp()">Abrir Spotify</button>
+    </div>
+    <div class="box">
+      <b>📺 En la tele o un altavoz</b>
+      <p class="muted" style="margin:6px 0 0">Abre la app de Spotify en la tele con tu cuenta. Si tu tele no tiene app de Spotify pero tiene Chromecast, abre Spotify en el móvil, toca el icono de dispositivos (abajo, junto a la canción) y elige la tele. Luego vuelve aquí y pulsa Actualizar. AirPlay no vale: tiene que ser Spotify Connect o Chromecast.</p>
+    </div>
     <div class="row"><button onclick="openDevices()">Actualizar</button><button class="ghost" onclick="closeModal()">Cerrar</button></div>`, 'devices');
   try {
     const j = await api('/me/player/devices');
-    devList = (j && j.devices || []).filter(d => d.id);
+    devList = (j && j.devices || []).filter(d => d.id && !(IS_MOBILE && d.name === 'Hitster casa'));
     const icon = t => ({ computer: '💻', smartphone: '📱', speaker: '🔊', tv: '📺', castvideo: '📺', castaudio: '🔊', automobile: '🚗' }[(t || '').toLowerCase()] || '🎵');
     const el = $('devlist'); if (!el) return;
-    el.innerHTML = devList.length ? devList.map((d, i) => `<button class="devb ${d.id === st.deviceId ? 'on' : ''}" onclick="A.pickDev(${i})">${icon(d.type)} ${esc(d.name)}${d.is_active ? ' <span class="muted">· activo</span>' : ''}</button>`).join('') : 'No hay dispositivos con Spotify abierto.';
+    el.innerHTML = devList.length ? devList.map((d, i) => `<button class="devb ${d.id === st.deviceId ? 'on' : ''}" onclick="A.pickDev(${i})">${icon(d.type)} ${esc(d.name)}${d.is_active ? ' <span class="muted">· activo</span>' : ''}</button>`).join('') : 'Todavía no hay ningún dispositivo con Spotify abierto.';
+    // coming back from the Spotify app: pick this phone automatically
+    if (auto && IS_MOBILE && !devList.some(d => d.id === st.deviceId)) {
+      const phones = devList.filter(d => (d.type || '').toLowerCase() === 'smartphone');
+      if (phones.length === 1) A.pickDev(devList.indexOf(phones[0]));
+    }
   } catch (e) { handleErr(e); }
 }
 
