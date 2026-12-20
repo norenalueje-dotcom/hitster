@@ -461,7 +461,7 @@ function revBoxHTML() {
   if (selTracks && selTracks.key === key) {
     const c = counts(selTracks.list);
     h += `<div class="sum"><span class="bdg">${c.total} canciones</span><span class="bdg ok">✓ ${c.ok} verificadas</span>${c.manual ? `<span class="bdg man">✎ ${c.manual} revisadas</span>` : ''}${c.dudosa ? `<span class="bdg dud">? ${c.dudosa} dudosas</span>` : ''}${c.fuera ? `<span class="bdg out">${c.fuera} fuera</span>` : ''}${c.pend ? `<span class="bdg">${c.pend} sin revisar</span>` : ''}</div>`;
-    if (!rev.running) h += `<div class="row">${c.pend ? `<button class="primary" onclick="runReview(false)">Revisar ${c.pend} canciones</button>` : ''}<button onclick="A.toReview()">Ver y corregir</button></div>${c.dudosa ? `<button class="small-link" onclick="runReview(true)">Volver a consultar las dudosas</button>` : ''}`;
+    if (!rev.running) h += `<div class="row">${c.pend ? `<button class="primary" onclick="runReview(false)">Revisar ${c.pend} canciones</button>` : ''}<button onclick="A.toReview()">Ver y corregir</button></div>${c.pend || c.dudosa ? `<p class="muted" style="margin:8px 0 0">Podéis empezar ya: al pulsar «Empezar partida» elegís jugar con todas o solo con las verificadas.</p>` : ''}${c.dudosa ? `<button class="small-link" onclick="runReview(true)">Volver a consultar las dudosas</button>` : ''}`;
   } else if (!rev.running) {
     h += `<p class="muted">Cada canción se contrasta con MusicBrainz, Wikidata, Apple Music y las otras ediciones de Spotify. Solo entran en la partida las que cuadran en al menos dos fuentes o las que reviséis vosotros.</p><button class="primary" style="width:100%" onclick="runReview(false)" ${st.playlists.length ? '' : 'disabled'}>Revisar años</button>`;
   }
@@ -574,24 +574,50 @@ function insertCard(pl, card) { let i = 0; while (i < pl.cards.length && pl.card
 function fits(cards, g, y) { if (y == null || g == null) return false; const lo = g > 0 ? cards[g - 1].year : -Infinity, hi = g < cards.length ? cards[g].year : Infinity; return lo <= y && y <= hi; }
 const playableRec = t => { const r = yearStore[t.id]; return r && r.year && (r.conf === 'ok' || r.conf === 'manual'); };
 
-async function startGame() {
+function withTimeout(p, ms) { return Promise.race([p, sleep(ms).then(() => null)]); }
+const lookups = {};
+function lookup(tr) {
+  const r = yearStore[tr.id]; if (r && (r.conf !== 'dudosa' || r.year)) return Promise.resolve(r);
+  if (!lookups[tr.id]) lookups[tr.id] = checkTrack(tr).finally(() => { delete lookups[tr.id]; });
+  return lookups[tr.id];
+}
+const usable = t => { const r = yearStore[t.id]; return !r || r.conf !== 'fuera'; };
+async function startGame(mode) {
   const st = getSetup();
   if (!st.playlists.length) return toast('Elige al menos una lista');
-  if (rev.running) return toast('Espera a que termine la revisión de años');
   if (sdkPlayer && sdkPlayer.activateElement) { try { sdkPlayer.activateElement(); } catch (e) {} }
   try {
     busy('Cargando canciones…');
     const list = await getSelectedTracks();
     busy(null);
     const c = counts(list);
-    if (c.pend) { screen = 'setup'; render(); return toast(`Antes de jugar hay que revisar el año de ${c.pend} canciones`, 5000); }
-    const deck0 = list.filter(playableRec);
-    if (deck0.length < 8) { screen = 'setup'; render(); return toast('Hay muy pocas canciones verificadas. Revisa las dudosas.', 5000); }
-    if (c.dudosa) toast(`${c.dudosa} canciones dudosas se quedan fuera hasta que las reviséis`, 4500);
+    const nAll = list.filter(usable).length;
+    if (!mode) {
+      if (!c.pend && !c.dudosa) mode = 'verified';
+      else {
+        modal(`<h2 style="margin-top:0">¿Con qué canciones jugáis?</h2>
+          <p class="muted">${c.playable} verificadas${c.dudosa ? ` · ${c.dudosa} dudosas` : ''}${c.pend ? ` · ${c.pend} sin revisar` : ''}</p>
+          <button class="devb" onclick="closeModal();startGame('all')" ${nAll < 8 ? 'disabled' : ''}>🎲 Con todas (${nAll})<br><span class="muted">Los años de las no revisadas se buscan mientras suena la canción. Al revelar podéis corregirlos.</span></button>
+          <button class="devb" onclick="closeModal();startGame('verified')" ${c.playable < 8 ? 'disabled' : ''}>✓ Solo verificadas (${c.playable})</button>
+          <button class="ghost" style="width:100%;margin-top:8px" onclick="closeModal()">Cancelar</button>`, 'menu');
+        return;
+      }
+    }
+    if (rev.running) rev.stop = true;
+    const deck0 = mode === 'all' ? list.filter(usable) : list.filter(playableRec);
+    if (deck0.length < 8) { screen = 'setup'; render(); return toast('Hay muy pocas canciones para jugar', 5000); }
     const hist = new Set(LS.get('hy_hist', []));
     const deck = shuffle(deck0).sort((a, b) => (hist.has(a.id) ? 1 : 0) - (hist.has(b.id) ? 1 : 0));
     S = { phase: 'turn', players: st.names.map(n => ({ name: n || 'Jugador', cards: [], tokens: st.tokens })), active: Math.floor(Math.random() * 2), target: st.target, deck, pos: 0, cur: null, winner: null };
-    for (const pl of S.players) { const tr = drawTrack(); pl.cards.push(mkCard(tr, yearStore[tr.id].year)); }
+    // starting cards: prefer songs whose year is already verified
+    for (const pl of S.players) {
+      const i = S.deck.findIndex((t, k) => k >= S.pos && playableRec(t));
+      let tr;
+      if (i >= 0) { [S.deck[S.pos], S.deck[i]] = [S.deck[i], S.deck[S.pos]]; tr = drawTrack(); }
+      else { tr = drawTrack(); busy('Buscando años…'); await withTimeout(lookup(tr), 15000); busy(null); }
+      const r = yearStore[tr.id] || {};
+      pl.cards.push(mkCard(tr, r.year || tr.syear));
+    }
     screen = 'game'; viewIdx = null;
     await nextTurn();
   } catch (e) { busy(null); handleErr(e); }
@@ -600,6 +626,8 @@ async function nextTurn() {
   S.phase = 'turn';
   S.cur = { track: drawTrack(), gap: null, steal: null, stealing: false, bonus: false };
   viewIdx = null; save(); render();
+  lookup(S.cur.track).catch(() => {});
+  const nx = S.deck[S.pos]; if (nx) lookup(nx).catch(() => {});
   await playCurrent();
 }
 function computeVerdicts() {
@@ -663,11 +691,24 @@ const A = {
     else { if (O.tokens < 1) return toast(`${O.name} no tiene fichas`); c.stealing = true; viewIdx = null; }
     save(); render();
   },
-  reveal() {
+  async reveal() {
     const c = S.cur; if (c.gap == null || c.stealing) return;
-    const r = yearStore[c.track.id] || {};
+    S.phase = 'reveal';
+    let r = yearStore[c.track.id];
+    if (!r || (!r.year && r.conf !== 'fuera')) {
+      c.loading = true; render();
+      r = (await withTimeout(lookup(c.track).catch(() => null), 15000)) || yearStore[c.track.id];
+      if (S.cur !== c || S.phase !== 'reveal') return;
+      c.loading = false;
+    }
+    if (!r || !r.year) r = { year: c.track.syear || null, conf: 'dudosa', votes: c.track.syear ? [{ src: 'Spotify', y: c.track.syear }] : [] };
     c.year = r.year ?? null; c.votes = r.votes || []; c.conf = r.conf;
-    S.phase = 'reveal'; computeVerdicts(); save(); render();
+    computeVerdicts(); save(); render();
+  },
+  pickYear(y) {
+    const c = S.cur; const r = yearStore[c.track.id] || {};
+    yearStore[c.track.id] = { ...r, name: c.track.name, artists: c.track.artists, year: y, conf: 'manual' }; saveStore();
+    c.year = y; c.conf = 'manual'; computeVerdicts(); save(); render();
   },
   fixYear() {
     const y = parseInt($('fixY').value); if (!(y >= 1900 && y <= THIS_YEAR + 1)) return toast('Año no válido');
@@ -926,6 +967,7 @@ function verdHTML(name, cls, val, fn) {
 }
 function renderReveal() {
   const c = S.cur, a = S.active, Pa = S.players[a], Po = S.players[1 - a], t = c.track;
+  if (c.loading) { modal(`<div class="rev"><div class="disc spin" style="width:110px;height:110px;margin:10px auto"></div><div>Buscando el año en MusicBrainz, Wikidata, Apple y Spotify…</div></div>`, 'reveal'); return; }
   let src;
   if (c.conf === 'manual') src = 'Año revisado por vosotros';
   else if (c.votes && c.votes.length) src = c.votes.map(v => `${v.src} ${v.y}`).join(' · ');
@@ -940,6 +982,7 @@ function renderReveal() {
     <div class="rtitle">${esc(cleanTitle(t.name))}</div>
     <div class="rartist">${esc(t.artists)}</div>
     <div class="muted" style="margin-top:6px">${esc(src)}</div>
+    ${c.conf === 'dudosa' ? (() => { const ys = [...new Set((c.votes || []).map(v => v.y))].sort((x, y) => x - y); return `<div class="outcome" style="font-weight:600"><span class="bdg dud">Dudosa</span> Las fuentes no coinciden.${ys.length > 1 ? ` ¿Cuál es?<div class="rvb" style="justify-content:center;margin-top:8px">${ys.map(y => `<button class="small ${y === c.year ? 'on' : ''}" onclick="A.pickYear(${y})">${y}</button>`).join('')}</div>` : ' Si sabes el año, corrígelo abajo.'}</div>`; })() : ''}
     <details ${c.year == null ? 'open' : ''}><summary>Corregir año</summary><div class="row" style="margin-top:8px"><input type="number" id="fixY" value="${c.year ?? ''}" placeholder="Año"><button style="flex:none" onclick="A.fixYear()">Guardar</button></div></details>
     ${verdHTML(Pa.name, 'c' + a, c.res, 'A.setRes')}
     ${c.steal ? verdHTML(Po.name + ' (robo)', 'c' + (1 - a), c.stealRes, 'A.setStealRes') : ''}
@@ -962,7 +1005,7 @@ function renderWon() {
 }
 
 /* ===================== Boot ===================== */
-if (S && S.phase === 'reveal' && S.cur && S.cur.loadingYear) { S.phase = 'turn'; S.cur.loadingYear = false; save(); }
+if (S && S.phase === 'reveal' && S.cur && (S.cur.loading || S.cur.loadingYear)) { S.phase = 'turn'; S.cur.loading = false; save(); }
 (async () => { await handleRedirect(); render(); })();
 </script>
 </body>
