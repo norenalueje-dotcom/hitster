@@ -617,9 +617,9 @@ const A = {
     const st = getSetup(); const i = st.playlists.findIndex(p => p.id === id);
     if (i >= 0) st.playlists.splice(i, 1);
     else { const p = (myPls || []).find(p => p.id === id); if (p) st.playlists.push({ id: p.id, name: p.name }); }
-    saveSetup(st); render();
+    saveSetup(st); updatePlUI();
   },
-  removePl(id) { const st = getSetup(); st.playlists = st.playlists.filter(p => p.id !== id); saveSetup(st); render(); },
+  removePl(id) { const st = getSetup(); st.playlists = st.playlists.filter(p => p.id !== id); saveSetup(st); updatePlUI(); },
   async addPlLink() {
     const v = $('pllink').value; const id = parsePlaylistId(v);
     if (!id) return toast('Pega un enlace de lista de Spotify (open.spotify.com/playlist/…)');
@@ -739,7 +739,18 @@ const A = {
 /* ===================== Render ===================== */
 const app = $('app');
 let myPls = null, plsLoading = false, revTab = 'dudosa', revQ = '';
+let lastScreen = null;
 function render() {
+  const same = lastScreen === screen;
+  const y = window.scrollY, sc = document.querySelector('.scroll'), st = sc ? sc.scrollTop : 0;
+  renderInner();
+  lastScreen = screen;
+  if (same) {
+    window.scrollTo(0, y);
+    const sc2 = document.querySelector('.scroll'); if (sc2) sc2.scrollTop = st;
+  }
+}
+function renderInner() {
   if (!LS.get('hy_token', null)) return renderLogin();
   if (screen === 'review') return renderReview();
   if (screen === 'setup' || !S) return renderSetup();
@@ -753,6 +764,20 @@ function renderLogin() {
     <p>Canciones de vuestras listas de Spotify.<br>Colócalas en tu línea del tiempo.<br>Gana quien llegue antes a 10.</p>
     <button class="primary big" onclick="login()">Conectar con Spotify</button>
     <p class="muted" style="margin-top:14px">Hace falta Spotify Premium.</p></div>`;
+}
+function chipsHTML(st) {
+  return st.playlists.length ? st.playlists.map(p => `<span class="chip">${esc(p.name)} <b onclick="A.removePl('${p.id}')">✕</b></span>`).join('') : '<span class="muted">Ninguna elegida todavía</span>';
+}
+/* Updates only the parts that change when choosing lists, so nothing jumps or scrolls */
+function updatePlUI() {
+  const st = getSetup(); const sel = new Set(st.playlists.map(p => p.id));
+  document.querySelectorAll('.pl[data-id]').forEach(b => {
+    const on = sel.has(b.dataset.id); b.classList.toggle('on', on);
+    const ck = b.querySelector('.ck'); if (ck) ck.textContent = on ? '✓' : '';
+  });
+  const ch = $('plchips'); if (ch) ch.innerHTML = chipsHTML(st);
+  renderRevBox();
+  const sb = $('startbtn'); if (sb) sb.disabled = !st.playlists.length;
 }
 function renderSetup() {
   const st = getSetup();
@@ -776,20 +801,20 @@ function renderSetup() {
     <h2>Tiempo de cada canción</h2>
     <div class="seg2">${clips.map(([s, l]) => `<button class="${st.clip === s ? 'on' : ''}" onclick="A.setClip(${s})">${l}</button>`).join('')}</div>
     <h2>Listas para la partida</h2>
-    <div class="chips">${st.playlists.length ? st.playlists.map(p => `<span class="chip">${esc(p.name)} <b onclick="A.removePl('${p.id}')">✕</b></span>`).join('') : '<span class="muted">Ninguna elegida todavía</span>'}</div>
+    <div class="chips" id="plchips">${chipsHTML(st)}</div>
     <div class="box">
       <div class="muted" style="margin-bottom:6px">Añadir por enlace (Compartir → Copiar enlace en Spotify)</div>
       <div class="row"><input type="text" id="pllink" placeholder="https://open.spotify.com/playlist/…"><button style="flex:none" onclick="A.addPlLink()">Añadir</button></div>
     </div>
     <div class="box"><div class="muted" style="margin-bottom:6px">Tus listas</div>
-      <div class="scroll">${myPls == null ? '<div class="muted">Cargando…</div>' : (myPls.length ? myPls.map(p => `<button class="pl ${sel.has(p.id) ? 'on' : ''}" onclick="A.togglePl('${p.id}')">${p.img ? `<img src="${esc(p.img)}" alt="">` : '<span class="ph"></span>'}<span class="nm"><div>${esc(p.name)}</div><div class="muted">${p.count != null ? p.count + ' canciones' : ''}${p.owner ? ' · ' + esc(p.owner) : ''}</div></span><span class="ck">${sel.has(p.id) ? '✓' : ''}</span></button>`).join('') : '<div class="muted">No hay listas</div>')}</div>
+      <div class="scroll">${myPls == null ? '<div class="muted">Cargando…</div>' : (myPls.length ? myPls.map(p => `<button class="pl ${sel.has(p.id) ? 'on' : ''}" data-id="${p.id}" onclick="A.togglePl('${p.id}')">${p.img ? `<img src="${esc(p.img)}" alt="">` : '<span class="ph"></span>'}<span class="nm"><div>${esc(p.name)}</div><div class="muted">${p.count != null ? p.count + ' canciones' : ''}${p.owner ? ' · ' + esc(p.owner) : ''}</div></span><span class="ck">${sel.has(p.id) ? '✓' : ''}</span></button>`).join('') : '<div class="muted">No hay listas</div>')}</div>
     </div>
     <h2>Años de las canciones</h2>
     <div class="box" id="revbox">${revBoxHTML()}</div>
     <h2>Dónde suena</h2>
     <button class="devb" onclick="openDevices()">🔊 ${esc(st.deviceName || 'Elegir dispositivo')}</button>
     <div style="height:14px"></div>
-    <button class="primary big" onclick="startGame()" ${st.playlists.length ? '' : 'disabled'}>${S && S.phase !== 'won' ? 'Empezar partida nueva' : 'Empezar partida'}</button>
+    <button class="primary big" id="startbtn" onclick="startGame()" ${st.playlists.length ? '' : 'disabled'}>${S && S.phase !== 'won' ? 'Empezar partida nueva' : 'Empezar partida'}</button>
     <div style="text-align:center;margin-top:16px">
       <button class="small-link" onclick="A.resetHist()">Olvidar canciones ya escuchadas (${histN})</button><br>
       <button class="small-link" onclick="A.exportFixes()">Copiar correcciones de años</button> · <button class="small-link" onclick="A.importFixes()">Pegar correcciones</button><br>
