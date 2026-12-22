@@ -690,8 +690,8 @@ async function startGame(mode) {
     const hist = new Set(LS.get('hy_hist', []));
     const deck = shuffle(deck0).sort((a, b) => (hist.has(a.id) ? 1 : 0) - (hist.has(b.id) ? 1 : 0));
     const room = S && S.room;
-    const prevStarter = S && S.starter != null ? S.starter : null;
-    const rematch = pendingRematch && prevStarter != null; pendingRematch = false;
+    const prevLoser = S && S.phase === 'won' && S.winner != null ? 1 - S.winner : null;
+    const rematch = pendingRematch && prevLoser != null; pendingRematch = false;
     S = { room, phase: 'turn', players: st.names.map(n => ({ name: n || 'Jugador', cards: [], tokens: st.tokens })), active: 0, target: st.target, deck, pos: 0, cur: null, winner: null, hist: [] };
     // starting cards: prefer songs whose year is already verified
     for (const pl of S.players) {
@@ -705,7 +705,7 @@ async function startGame(mode) {
     // who starts: on a rematch, take turns; otherwise the oldest starting song starts
     const y0 = S.players[0].cards[0].year, y1 = S.players[1].cards[0].year;
     let msg;
-    if (rematch) { S.starter = 1 - prevStarter; msg = `Revancha: empieza ${S.players[S.starter].name}`; }
+    if (rematch) { S.starter = prevLoser; msg = `Revancha: empieza ${S.players[S.starter].name}, que perdió la anterior`; }
     else {
       S.starter = y0 === y1 ? Math.floor(Math.random() * 2) : (y0 < y1 ? 0 : 1);
       msg = `Sorteo: ${S.players[0].name} ${y0} · ${S.players[1].name} ${y1} → empieza ${S.players[S.starter].name}${y0 === y1 ? ' (empate, a suertes)' : ' (año más antiguo)'}`;
@@ -718,7 +718,7 @@ async function startGame(mode) {
 }
 let pendingRematch = false;
 async function nextTurn() {
-  S.phase = 'turn';
+  S.phase = 'turn'; S.turn = (S.turn || 0) + 1;
   S.cur = { track: drawTrack(), gap: null, steal: null, stealing: false, bonus: false };
   viewIdx = null; save(); render();
   lookup(S.cur.track).catch(() => {});
@@ -889,7 +889,9 @@ const A = {
   setRes(v) { if (S.cur.steal) return; S.cur.res = v; save(); render(); },
   setStealRes(v) { S.cur.stealRes = v; save(); render(); },
   bonus(v) { S.cur.bonus = v; save(); },
-  async confirm() {
+  async confirm(t) {
+    // only once per turn: a double tap, or both phones pressing, must not pass the turn twice
+    if (!S || S.phase !== 'reveal' || (t != null && t !== S.turn)) return;
     const c = S.cur, a = S.active, Pa = S.players[a], Po = S.players[1 - a];
     if ((c.res || (c.steal && c.stealRes)) && c.year == null) return toast('Pon el año antes de seguir');
     if (sdkPlayer && sdkPlayer.activateElement) { try { sdkPlayer.activateElement(); } catch (e) {} }
@@ -913,7 +915,12 @@ const A = {
     S.active = 1 - a;
     await nextTurn();
   },
-  async skip() { if (S.cur && S.cur.steal) S.players[1 - S.active].tokens++; await nextTurn(); },
+  async skip(t) {
+    // another song for the SAME player (the turn does not pass)
+    if (!S || S.phase !== 'turn' || (t != null && t !== S.turn)) return;
+    if (S.cur && S.cur.steal) S.players[1 - S.active].tokens++;
+    await nextTurn(); toast(`Otra canción: sigue el turno de ${S.players[S.active].name}`);
+  },
   play() { return togglePlay(); },
   replay() { return playCurrent(); },
   stealYear(v) {
@@ -1323,7 +1330,7 @@ function renderGame() {
     <div class="player">
       <div id="disc" class="disc ${playing ? 'spin' : ''}"></div>
       <div style="flex:1;min-width:0">
-        <div class="ctrls"><button id="pp" onclick="A.play()">${playing ? '⏸ Pausa' : '▶︎ Play'}</button><button onclick="A.replay()" title="Desde el principio">⟲</button><button onclick="A.skip()" title="Otra canción">⏭</button></div>
+        <div class="ctrls"><button id="pp" onclick="A.play()">${playing ? '⏸ Pausa' : '▶︎ Play'}</button><button onclick="A.replay()" title="Desde el principio">⟲</button><button onclick="A.skip(${S.turn ?? 'null'})" title="Otra canción (mismo turno)">⏭</button></div>
         <div class="clk" id="clk"></div><div class="cbar"><i id="cbar"></i></div>
         <div class="dev" ${ROLE === 'host' ? 'onclick="openDevices()"' : ''}>🔊 ${esc(ROLE === 'host' ? (st.deviceName || 'Elegir dónde suena') : (remoteDev || 'En el móvil de quien comparte'))}</div>
       </div>
@@ -1373,7 +1380,7 @@ function renderReveal() {
     ${c.steal ? `<div class="verd"><span class="who c${1 - a}">${esc(Po.name)} (robo)</span><span>dijo <b>${c.steal.year ?? '—'}</b> ${c.stealRes ? '<span class="bdg ok">✓ Acierta</span>' : '<span class="bdg dud">✗ Falla</span>'}</span></div>` : ''}
     <label class="bonus"><input type="checkbox" ${c.bonus ? 'checked' : ''} onchange="A.bonus(this.checked)"> +1 ficha para ${esc(Pa.name)} (acertó título y artista)</label>
     <div class="outcome">${outcome}</div>
-    <button class="primary big" onclick="A.confirm()">Siguiente canción</button>
+    <button class="primary big" onclick="this.disabled=true;A.confirm(${S.turn ?? 'null'})">Siguiente canción</button>
   </div>`, 'reveal');
 }
 function renderWon() {
@@ -1382,7 +1389,7 @@ function renderWon() {
   app.innerHTML = `<div class="wrap">
     ${topHTML()}
     <div class="win"><div class="t">🏆</div><div class="w c${S.winner}">¡Gana ${esc(w.name)}!</div></div>
-    ${ROLE === 'host' ? `<button class="primary big" onclick="pendingRematch=true;startGame()">Revancha (empieza ${esc(S.players[1 - (S.starter ?? 1)].name)})</button>
+    ${ROLE === 'host' ? `<button class="primary big" onclick="pendingRematch=true;startGame()">Revancha (empieza ${esc(S.players[1 - S.winner].name)})</button>
     <div style="height:8px"></div>
     <button class="big" onclick="A.toSetup()">Cambiar listas o ajustes</button>` : '<p class="muted" style="text-align:center">Esperando a que empiece otra partida…</p>'}
     <div class="box" style="margin-top:14px">${rankHTML()}</div>
