@@ -160,7 +160,11 @@ const $ = id => document.getElementById(id);
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 let toastT;
-function toast(msg, ms = 3500) { $('toast').innerHTML = `<div class="toast">${esc(msg)}</div>`; clearTimeout(toastT); toastT = setTimeout(() => $('toast').innerHTML = '', ms); }
+let relayToast = false;
+function toast(msg, ms = 3500) {
+  $('toast').innerHTML = `<div class="toast">${esc(msg)}</div>`; clearTimeout(toastT); toastT = setTimeout(() => $('toast').innerHTML = '', ms);
+  if (relayToast && ROLE === 'host' && chan && online.status === 'on') { try { chan.send({ type: 'broadcast', event: 'toast', payload: { msg, ms } }); } catch (e) {} }
+}
 function busy(msg) { $('busy').innerHTML = msg ? `<div class="busy"><div class="disc spin" style="width:90px;height:90px;margin:0"></div><div>${esc(msg)}</div></div>` : ''; }
 let modalKind = null;
 function modal(html, kind) { modalKind = html ? (kind || 'other') : null; $('modal').innerHTML = html ? `<div class="ov" onclick="if(event.target===this&&modalKind!=='reveal')closeModal()"><div class="sheet">${html}</div></div>` : ''; }
@@ -835,19 +839,21 @@ const A = {
   },
   gap(g) {
     if (!S || S.phase !== 'turn') return;
-    const c = S.cur, O = S.players[1 - S.active];
-    if (c.stealing) {
-      c.steal = { gap: g }; c.stealing = false;
-    } else {
-      if (c.steal) return toast('El turno está robado: solo cuenta la apuesta del que roba');
-      c.gap = g;
-    }
+    const c = S.cur, O = S.players[1 - S.active], cards = S.players[S.active].cards;
+    if (c.stealing || c.steal) {
+      // the thief picks (or changes) their gap; the token goes "on the table" when the steal starts
+      if (!c.steal) { if (O.tokens < 1) return toast(`${O.name} no tiene fichas`); O.tokens--; }
+      const y = c.steal ? c.steal.year : null;
+      const keep = y != null && inBounds(bounds(cards, g), y);
+      c.steal = { gap: g, year: keep ? y : null }; c.stealing = false;
+      if (y != null && !keep) toast(`${y} no cabe en ese hueco: vuelve a apostar el año`);
+    } else c.gap = g;
     save(); render();
   },
   steal() {
     if (!S || S.phase !== 'turn') return;
     const c = S.cur, O = S.players[1 - S.active];
-    if (c.steal) c.steal = null;
+    if (c.steal) { c.steal = null; O.tokens++; }
     else if (c.stealing) c.stealing = false;
     else { if (O.tokens < 1) return toast(`${O.name} no tiene fichas`); c.stealing = true; viewIdx = null; }
     save(); render();
@@ -895,7 +901,7 @@ const A = {
       steal: c.steal ? { player: 1 - a, b: bS, year: c.steal.year } : null, stealRes: !!c.stealRes, winner, tokenLost: !!(c.steal && !c.stealRes) });
     if (c.res) insertCard(Pa, card);
     else if (c.steal && c.stealRes) insertCard(Po, card);
-    if (c.steal && !c.stealRes) Po.tokens = Math.max(0, Po.tokens - 1);
+    if (c.steal && c.stealRes) Po.tokens++; // the token was put on the table when stealing: a winner gets it back
     if (c.bonus) Pa.tokens = Math.min(Pa.tokens + 1, 5);
     checkWinner();
     if (S.phase === 'won') {
@@ -907,14 +913,19 @@ const A = {
     S.active = 1 - a;
     await nextTurn();
   },
-  async skip() { await nextTurn(); },
+  async skip() { if (S.cur && S.cur.steal) S.players[1 - S.active].tokens++; await nextTurn(); },
   play() { return togglePlay(); },
   replay() { return playCurrent(); },
   stealYear(v) {
     if (!S || S.phase !== 'turn' || !S.cur.steal) return;
     const y = parseInt(v); if (!(y >= 1900 && y <= THIS_YEAR + 1)) return toast('Pon un año válido');
-    const bnd = bounds(S.players[S.active].cards, S.cur.steal.gap);
-    if (!inBounds(bnd, y)) return toast(`${y} no cabe en «${boundsLabel(bnd)}». Cambia el año o el hueco.`, 4500);
+    const cards = S.players[S.active].cards;
+    if (!inBounds(bounds(cards, S.cur.steal.gap), y)) {
+      // the year decides: move the bet to the gap where that year fits
+      const g = cards.filter(k => k.year <= y).length;
+      S.cur.steal.gap = g;
+      toast(`Apuesta ${y}: hueco cambiado a «${gapLabel(cards, g)}»`, 4500);
+    }
     S.cur.steal.year = y; save(); render();
   },
   histFix(i, yv, resOv) {
@@ -1008,6 +1019,7 @@ async function connectRoom(code) {
   chan = sbClient.channel('hitster-' + code, { config: { broadcast: { self: false } } });
   chan.on('broadcast', { event: 'state' }, ({ payload }) => { if (ROLE === 'guest') applyRemote(payload); })
     .on('broadcast', { event: 'act' }, ({ payload }) => { if (ROLE === 'host') runRemoteAct(payload); })
+    .on('broadcast', { event: 'toast' }, ({ payload }) => { if (ROLE === 'guest' && payload) toast(payload.msg, payload.ms); })
     .on('broadcast', { event: 'hello' }, () => { if (ROLE === 'host') { online.guestSeen = Date.now(); syncNow(); updateOnlineBadge(); } })
     .subscribe(st => {
       if (st === 'SUBSCRIBED') { online.status = 'on'; if (ROLE === 'guest') sendHello(); else syncNow(); }
@@ -1051,7 +1063,9 @@ function applyRemote(p) {
 const REMOTE_ACTS = ['stealYear', 'histFix', 'gap', 'steal', 'reveal', 'setRes', 'setStealRes', 'bonus', 'confirm', 'pickYear', 'fixYear', 'skip', 'play', 'replay', 'removeCard'];
 function runRemoteAct(p) {
   if (!p || !REMOTE_ACTS.includes(p.name) || !S) return;
+  relayToast = true;
   try { const r = A[p.name](...(p.args || [])); if (r && r.catch) r.catch(handleErr); } catch (e) { handleErr(e); }
+  finally { relayToast = false; }
 }
 function renderGuest() {
   if (!S) {
@@ -1320,7 +1334,7 @@ function renderGame() {
       ? `<div class="box row" style="border:2px solid var(--p${1 - a});margin:10px 0;padding:8px 12px"><span>🎟 <b class="c${1 - a}">${esc(Po.name)}</b> apuesta <b>${c.steal.year}</b></span><button class="small" style="flex:none" onclick="stealEdit=true;render()">Cambiar</button></div>`
       : `<div class="box" style="border:2px solid var(--p${1 - a});margin:10px 0">
       <b class="c${1 - a}">🎟 ${esc(Po.name)}, ¿qué año exacto?</b>
-      <p class="muted" style="margin:4px 0 8px">Al robar, ${esc(Pa.name)} ya no puede ganar esta carta. Hay que acertar el hueco y el año exacto; si falla, pierde la ficha.</p>
+      <p class="muted" style="margin:4px 0 8px">Al robar, ${esc(Pa.name)} ya no puede ganar esta carta. Toca otro + para cambiar de hueco. Hay que acertar el año exacto: si aciertas recuperas la ficha, si fallas la pierdes.</p>
       <div class="row"><input type="number" id="stY" inputmode="numeric" placeholder="Año" value="${c.steal.year ?? ''}"><button style="flex:none" class="primary" onclick="stealEdit=false;A.stealYear($('stY').value)">Apostar</button></div>
     </div>`) : ''}
     ${timelineHTML(view, view === a && S.phase === 'turn')}
