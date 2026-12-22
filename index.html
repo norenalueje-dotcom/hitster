@@ -4,7 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#14122b">
-<meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Hitster">
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -220,7 +219,7 @@ async function login() {
 }
 async function tokenRequest(params) {
   const r = await fetch('https://accounts.spotify.com/api/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params) });
-  if (!r.ok) throw new Error('Spotify no dio acceso (' + r.status + ')');
+  if (!r.ok) { const e = new Error('Spotify no dio acceso (' + r.status + ')'); e.status = r.status; throw e; }
   const j = await r.json();
   const old = LS.get('hy_token', {}) || {};
   const t = { access: j.access_token, refresh: j.refresh_token || old.refresh, exp: Date.now() + (j.expires_in - 60) * 1000 };
@@ -244,7 +243,14 @@ async function getToken() {
   if (Date.now() < t.exp) return t.access;
   if (!t.refresh) { LS.del('hy_token'); throw new Error('nologin'); }
   if (!refreshing) refreshing = tokenRequest({ grant_type: 'refresh_token', refresh_token: t.refresh, client_id: CLIENT_ID }).finally(() => refreshing = null);
-  try { return (await refreshing).access; } catch (e) { LS.del('hy_token'); throw new Error('nologin'); }
+  try { return (await refreshing).access; }
+  catch (e) {
+    // another tab/window may have refreshed the session meanwhile: use its token
+    const t2 = LS.get('hy_token', null);
+    if (t2 && t2.access && Date.now() < t2.exp) return t2.access;
+    if (e.status === 400 || e.status === 401) { LS.del('hy_token'); throw new Error('nologin'); }
+    throw new Error('No hay conexión con Spotify ahora mismo. Revisa el wifi y vuelve a intentarlo.');
+  }
 }
 async function api(path, opts = {}, retry = true) {
   const url = path.startsWith('http') ? path : API + path;
@@ -649,7 +655,29 @@ async function openDevices(auto) {
 
 /* ===================== Game state ===================== */
 let S = LS.get('hy_game', null);
-let screen = S ? 'game' : 'setup';
+let screen = S && !(S.phase === 'won' || (S.mode === 'rosco' && S.r && S.r.phase === 'end')) ? 'game' : 'home';
+const IS_STANDALONE = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+let spStatus = { state: 'idle', at: 0 };
+async function checkSpotify(force) {
+  if (!force && spStatus.state !== 'idle' && Date.now() - spStatus.at < 60000) return;
+  spStatus = { state: 'checking', at: Date.now() }; updateSpBox();
+  try {
+    let name = null;
+    try { const me = await api('/me'); name = me && (me.display_name || me.id); }
+    catch (e) { if (e.message === 'nologin') throw e; await api('/me/playlists?limit=1'); }
+    spStatus = { state: 'ok', name, at: Date.now() };
+  } catch (e) {
+    spStatus = { state: e.message === 'nologin' ? 'out' : 'err', msg: e.message, at: Date.now() };
+  }
+  if (spStatus.state === 'out') render(); else updateSpBox();
+}
+function spBoxHTML() {
+  const st = spStatus;
+  if (st.state === 'ok') return `<div class="row"><span>🟢 Spotify conectado${st.name ? ` como <b>${esc(st.name)}</b>` : ''}</span><button class="small ghost" style="flex:none" onclick="checkSpotify(true)">Comprobar</button></div>`;
+  if (st.state === 'err') return `<div>🟠 Spotify no responde: <span class="muted">${esc(st.msg)}</span></div><div class="row" style="margin-top:8px"><button class="small" onclick="checkSpotify(true)">Reintentar</button><button class="small primary" onclick="login()">Volver a conectar</button></div>`;
+  return '<div class="muted">Comprobando Spotify…</div>';
+}
+function updateSpBox() { const el = $('spbox'); if (el) el.innerHTML = spBoxHTML(); }
 let viewIdx = null;
 function save() { if (ROLE === 'guest') return; LS.set('hy_game', S); sync(); }
 function addHist(id) { const h = LS.get('hy_hist', []); h.push(id); LS.set('hy_hist', h.slice(-3000)); }
@@ -993,7 +1021,9 @@ const A = {
   toSetup() { screen = 'setup'; closeModal(); render(); },
   toGame() { screen = 'game'; render(); },
   toReview() { screen = 'review'; render(); },
-  endGame() { if (!confirm('¿Terminar la partida?')) return; closeModal(); S = null; LS.del('hy_game'); screen = 'setup'; render(); },
+  endGame() { if (!confirm('¿Terminar la partida?')) return; closeModal(); S = null; LS.del('hy_game'); screen = 'home'; render(); },
+  toHome() { screen = 'home'; closeModal(); render(); },
+  openGame(g) { const st = getSetup(); st.game = g; saveSetup(st); screen = 'setup'; render(); window.scrollTo(0, 0); },
   resetRank() { const g = getSetup().game || 'hitster'; if (!confirm(`¿Poner a cero el ranking de ${g === 'rosco' ? 'Rosco' : 'Hitster'}?`)) return; LS.del(RANK_KEY[g]); render(); },
   setGame(g) { const st = getSetup(); st.game = g; saveSetup(st); render(); },
   setR(k, v) { const st = getSetup(); st[k] = v; saveSetup(st); render(); },
@@ -1361,10 +1391,26 @@ function renderInner() {
   if (ROLE === 'guest') return renderGuest();
   if (!LS.get('hy_token', null)) return renderLogin();
   if (screen === 'review') return renderReview();
+  if (screen === 'home') return renderHome();
   if (screen === 'setup' || !S) return renderSetup();
   if (S.mode === 'rosco') return renderRosco();
   if (S.phase === 'won') return renderWon();
   return renderGame();
+}
+function renderHome() {
+  checkSpotify();
+  const running = S && !(S.phase === 'won' || (S.mode === 'rosco' && S.r && S.r.phase === 'end'));
+  const rk = k => { const R = getRank(k); const n = getSetup().names; return `${esc(n[0])} ${R.wins[n[0]] || 0} – ${R.wins[n[1]] || 0} ${esc(n[1])}`; };
+  app.innerHTML = `<div class="wrap" style="text-align:center">
+    <div class="logo" style="margin-top:4vh">HITSTER<span>CASA</span></div>
+    <div class="disc spin" style="width:120px;height:120px;margin:22px auto"></div>
+    <div class="box" id="spbox" style="text-align:left">${spBoxHTML()}</div>
+    ${running ? `<button class="primary big" style="margin:6px 0" onclick="A.toGame()">▶︎ Continuar la partida (${S.mode === 'rosco' ? 'Rosco' : 'Hitster'})</button>` : ''}
+    <button class="big" style="margin:8px 0;text-align:left;padding:18px" onclick="A.openGame('hitster')">🎯 <b>Hitster</b><br><span class="muted" style="font-weight:500">Coloca las canciones en tu línea del tiempo · ${rk('hitster')}</span></button>
+    <button class="big" style="margin:8px 0;text-align:left;padding:18px" onclick="A.openGame('rosco')">🅰️ <b>Rosco musical</b><br><span class="muted" style="font-weight:500">Pasapalabra con títulos de canciones · sola o ${rk('rosco')}</span></button>
+    ${IS_STANDALONE ? `<p class="muted" style="text-align:left;margin-top:14px">ℹ️ Estás usando el icono de la pantalla de inicio. En iPhone, el icono guarda sus propios datos (sesión de Spotify, listas, correcciones y ranking), separados de Safari.</p>` : ''}
+    <div style="margin-top:14px"><button class="small-link" onclick="logout()">Desconectar Spotify</button></div>
+  </div>`;
 }
 function renderLogin() {
   app.innerHTML = `<div class="wrap hero">
@@ -1372,7 +1418,8 @@ function renderLogin() {
     <div class="disc spin"></div>
     <p>Canciones de vuestras listas de Spotify.<br>Colócalas en tu línea del tiempo.<br>Gana quien llegue antes a 10.</p>
     <button class="primary big" onclick="login()">Conectar con Spotify</button>
-    <p class="muted" style="margin-top:14px">Hace falta Spotify Premium.</p></div>`;
+    <p class="muted" style="margin-top:14px">Hace falta Spotify Premium.</p>
+    ${IS_STANDALONE ? '<p class="muted">Si al volver de Spotify sigues aquí, abre la app desde Safari en vez de desde el icono (el icono guarda sus datos aparte).</p>' : ''}</div>`;
 }
 const PL_SUGGEST = ['Éxitos España', 'Pop español', 'Años 80', 'Años 90', 'Éxitos 2000', 'Rock español', 'Clásicos del rock', 'Canciones del verano', 'Movida madrileña', 'Eurovisión'];
 let plSearch = null;
@@ -1415,7 +1462,7 @@ function renderSetup() {
   const H = g === 'hitster';
   const clips = [[30, '30 s'], [60, '1 min'], [90, '1:30'], [0, 'Entera']];
   app.innerHTML = `<div class="wrap">
-    <div class="logo" style="font-size:30px;margin:10px 0 14px">HITSTER<span style="display:inline;font-size:14px;margin-left:8px">CASA</span></div>
+    <div class="row" style="margin:6px 0 12px"><button class="ghost small" style="flex:none" onclick="A.toHome()">← Inicio</button><div class="logo" style="font-size:24px;text-align:right">HITSTER<span style="display:inline;font-size:12px;margin-left:6px">CASA</span></div></div>
     <div class="tabs" style="margin-bottom:10px"><button class="${H ? 'on' : ''}" style="padding:12px;font-size:15px" onclick="A.setGame('hitster')">🎯 Hitster</button><button class="${!H ? 'on' : ''}" style="padding:12px;font-size:15px" onclick="A.setGame('rosco')">🅰️ Rosco musical</button></div>
     ${resume}
     ${H || !st.rSolo ? `<div class="box">${rankHTML(g)}</div>` : ''}
