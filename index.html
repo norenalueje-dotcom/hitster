@@ -1130,10 +1130,11 @@ async function startRosco() {
     const pool = shuffle(list).sort((a, b) => (hist.has(a.id) ? 1 : 0) - (hist.has(b.id) ? 1 : 0));
     const used = new Set(), mode = st.rMode || 'mixto';
     const pick = (L, kind) => pool.find(t => !used.has(t.id) && fitsLetter(t, L, kind));
-    const ros = [[], []];
+    const solo = !!st.rSolo, NP = solo ? 1 : 2;
+    const ros = solo ? [[]] : [[], []];
     // the rarest letters choose first, so they are more likely to get a song
     const order = ROSCO_LETTERS.map((L, k) => ({ L, k, n: pool.filter(t => fitsLetter(t, L, mode === 'contiene' ? 'contiene' : 'empieza')).length })).sort((a, b) => a.n - b.n);
-    for (const { L, k } of order) for (const i of [0, 1]) {
+    for (const { L, k } of order) for (let i = 0; i < NP; i++) {
       let kind = mode === 'contiene' ? 'contiene' : 'empieza';
       let t = pick(L, kind);
       if (!t && mode === 'mixto') { kind = 'contiene'; t = pick(L, kind); }
@@ -1144,11 +1145,13 @@ async function startRosco() {
     const rematch = pendingRoscoRematch && prevLoser != null; pendingRoscoRematch = false;
     const secs = st.rTime ?? 180, limit = secs ? secs * 1000 : null;
     const room = S && S.room;
-    S = { room, mode: 'rosco', players: st.names.map(n => ({ name: n || 'Jugador' })), active: rematch ? prevLoser : Math.floor(Math.random() * 2), deck: pool, cur: null,
-      r: { ros, pos: [-1, -1], done: [false, false], left: [limit, limit], limit, running: false, phase: 'play', turn: 0, used: [...used], winner: null } };
+    const names = solo ? [st.names[0]] : st.names;
+    S = { room, mode: 'rosco', players: names.map(n => ({ name: n || 'Jugador' })), active: solo ? 0 : (rematch ? prevLoser : Math.floor(Math.random() * 2)), deck: pool, cur: null,
+      r: { solo, ros, pos: ros.map(() => -1), done: ros.map(() => false), left: ros.map(() => limit), limit, running: false, phase: 'play', turn: 0, used: [...used], winner: null } };
     const missing = ros[0].filter(x => x.st === 'none').map(x => x.L);
-    S.drawMsg = (rematch ? `Revancha: empieza ${S.players[S.active].name}, que perdió` : `A suertes: empieza ${S.players[S.active].name}`) + (missing.length ? ` · Sin canción para: ${missing.join(' ')}` : '');
-    screen = 'game'; viewIdx = null; toast(S.drawMsg, 5000);
+    const miss = missing.length ? `Sin canción para: ${missing.join(' ')}` : '';
+    S.drawMsg = solo ? miss : (rematch ? `Revancha: empieza ${S.players[S.active].name}, que perdió` : `A suertes: empieza ${S.players[S.active].name}`) + (miss ? ' · ' + miss : '');
+    screen = 'game'; viewIdx = null; if (S.drawMsg) toast(S.drawMsg, 5000);
     await rGoTo(S.active);
   } catch (e) { busy(null); handleErr(e); }
 }
@@ -1161,7 +1164,9 @@ async function rGoTo(i) {
   rStartClock(); save(); render();
   await playCurrent();
 }
-function rNextPlayer(passTurn) { const a = S.active, o = 1 - a; if (passTurn && !rIsDone(o)) return o; if (!rIsDone(a)) return a; if (!rIsDone(o)) return o; return -1; }
+function rNextPlayer(passTurn) {
+  if (S.r.solo) return rIsDone(0) ? -1 : 0;
+  const a = S.active, o = 1 - a; if (passTurn && !rIsDone(o)) return o; if (!rIsDone(a)) return a; if (!rIsDone(o)) return o; return -1; }
 async function rAfter(passTurn) {
   rStopClock();
   const nx = rNextPlayer(passTurn);
@@ -1171,9 +1176,12 @@ async function rAfter(passTurn) {
 }
 function rEnd() {
   const r = S.r; rStopClock(); r.phase = 'end'; r.turn++;
-  const s0 = rScore(0), s1 = rScore(1);
-  r.winner = s0.ok !== s1.ok ? (s0.ok > s1.ok ? 0 : 1) : (s0.bad !== s1.bad ? (s0.bad < s1.bad ? 0 : 1) : null);
-  if (ROLE === 'host' && !r.counted) {
+  if (r.solo) r.winner = null;
+  else {
+    const s0 = rScore(0), s1 = rScore(1);
+    r.winner = s0.ok !== s1.ok ? (s0.ok > s1.ok ? 0 : 1) : (s0.bad !== s1.bad ? (s0.bad < s1.bad ? 0 : 1) : null);
+  }
+  if (ROLE === 'host' && !r.counted && !r.solo) {
     r.counted = true;
     const R = getRank('rosco');
     if (r.winner != null) { const nm = S.players[r.winner].name; R.wins[nm] = (R.wins[nm] || 0) + 1; }
@@ -1185,7 +1193,7 @@ function rEnd() {
 }
 setInterval(() => {
   if (!S || S.mode !== 'rosco' || !S.r) return;
-  for (const i of [0, 1]) { const el = $('rclk' + i); if (el) { const v = rLeft(i); el.textContent = v == null ? '∞' : fmt(v); } }
+  for (let i = 0; i < S.players.length; i++) { const el = $('rclk' + i); if (el) { const v = rLeft(i); el.textContent = v == null ? '∞' : fmt(v); } }
   if (ROLE === 'host' && S.r.running && rLeft(S.active) <= 0) {
     S.r.done[S.active] = true; toast(`⏱ Se acabó el tiempo de ${S.players[S.active].name}`);
     rAfter(true).catch(handleErr);
@@ -1207,7 +1215,7 @@ Object.assign(A, {
     S.r.used.push(c.id); it.track = slimTrack(c); S.cur = { track: it.track }; S.r.turn++; addHist(c.id);
     save(); render(); await playCurrent();
   },
-  rRematch() { pendingRoscoRematch = true; startRosco(); }
+  rRematch() { pendingRoscoRematch = !(S && S.r && S.r.solo); startRosco(); }
 });
 function roscoHTML(i, size, center) {
   const ros = S.r.ros[i], n = ros.length, R = size / 2 - 21;
@@ -1221,15 +1229,15 @@ function roscoHTML(i, size, center) {
 function renderRosco() {
   const r = S.r, a = S.active;
   if (r.phase === 'end') return renderRoscoEnd();
-  const view = viewIdx == null ? a : viewIdx, st = getSetup();
+  const view = r.solo || viewIdx == null ? a : viewIdx, st = getSetup();
   const it = r.ros[a][r.pos[a]] || {};
   const chips = S.players.map((p, i) => { const sc = rScore(i); const v = rLeft(i); return `<div class="pchip c${i} ${i === a ? 'act' : ''}" onclick="A.view(${i})"><div class="n">${esc(p.name)}</div><div class="s">✓ ${sc.ok} · ✗ ${sc.bad} · ⏱ <span id="rclk${i}">${v == null ? '∞' : fmt(v)}</span></div>${rIsDone(i) ? '<div class="muted" style="font-size:12px;margin-top:2px">terminado</div>' : ''}</div>`; }).join('');
   const center = view === a
-    ? `<div class="rbig c${a}">${it.L || ''}</div><div class="rkind">${it.kind === 'contiene' ? 'Contiene la' : 'Empieza por la'} <b>${it.L || ''}</b></div><div class="muted" style="font-size:12.5px;margin-top:4px">Turno de <b class="c${a}">${esc(S.players[a].name)}</b></div>`
+    ? `<div class="rbig c${a}">${it.L || ''}</div><div class="rkind">${it.kind === 'contiene' ? 'Contiene la' : 'Empieza por la'} <b>${it.L || ''}</b></div>${r.solo ? '' : `<div class="muted" style="font-size:12.5px;margin-top:4px">Turno de <b class="c${a}">${esc(S.players[a].name)}</b></div>`}`
     : `<div class="muted">Rosco de</div><div style="font-weight:800;font-size:18px" class="c${view}">${esc(S.players[view].name)}</div>`;
   app.innerHTML = `<div class="wrap">
     <div class="top">${chips}<button class="menu" onclick="A.menu()">☰</button></div><div id="onl" class="muted" style="margin-top:6px;font-size:12.5px">${onlineBadgeText()}</div>
-    ${r.turn <= 1 && S.drawMsg ? `<div class="muted" style="font-size:13.5px;margin-top:8px">🎲 ${esc(S.drawMsg)}</div>` : ''}
+    ${r.turn <= 1 && S.drawMsg ? `<div class="muted" style="font-size:13.5px;margin-top:8px">${r.solo ? 'ℹ️' : '🎲'} ${esc(S.drawMsg)}</div>` : ''}
     <div class="player">
       <div id="disc" class="disc ${playing ? 'spin' : ''}"></div>
       <div style="flex:1;min-width:0">
@@ -1238,7 +1246,7 @@ function renderRosco() {
         <div class="dev" ${ROLE === 'host' ? 'onclick="openDevices()"' : ''}>🔊 ${esc(ROLE === 'host' ? (st.deviceName || 'Elegir dónde suena') : (remoteDev || 'En el móvil de quien comparte'))}</div>
       </div>
     </div>
-    <div class="tabs">${S.players.map((p, i) => `<button class="${view === i ? 'on' : ''} c${i}" onclick="A.view(${i})">Rosco de ${esc(p.name)}</button>`).join('')}</div>
+    ${r.solo ? '' : `<div class="tabs">${S.players.map((p, i) => `<button class="${view === i ? 'on' : ''} c${i}" onclick="A.view(${i})">Rosco de ${esc(p.name)}</button>`).join('')}</div>`}
     <div style="display:flex;justify-content:center">${roscoHTML(view, 330, center)}</div>
     <p class="muted" style="text-align:center;font-size:12.5px">🔀 cambia la canción si no se oye o es imposible. El reloj se para al pulsar «Responder».</p>
   </div>
@@ -1260,12 +1268,23 @@ function renderRoscoReveal() {
       <button class="big" style="background:var(--bad);color:#2a0808" onclick="this.disabled=true;A.rJudge(false,${r.turn})">✗ Falló</button>
       <button class="big" style="background:var(--ok);color:#06210f" onclick="this.disabled=true;A.rJudge(true,${r.turn})">✓ Acertó</button>
     </div>
-    <p class="muted">Si acierta, sigue ${esc(S.players[a].name)}. Si falla, le toca a ${esc(S.players[1 - a].name)}.</p>
+    <p class="muted">${r.solo ? 'Sé sincera 😉. Tanto si aciertas como si fallas, sigues con la siguiente letra.' : `Si acierta, sigue ${esc(S.players[a].name)}. Si falla, le toca a ${esc(S.players[1 - a].name)}.`}</p>
   </div>`, 'reveal');
 }
 function renderRoscoEnd() {
   closeModal();
-  const r = S.r, sc = [rScore(0), rScore(1)];
+  const r = S.r;
+  if (r.solo) {
+    const sc = rScore(0), tot = r.ros[0].filter(x => x.track).length;
+    app.innerHTML = `<div class="wrap">
+      <div class="win"><div class="t">${sc.ok === tot ? '🏆' : '🎶'}</div><div class="w c0">${sc.ok} de ${tot}</div><div class="muted">✓ ${sc.ok} aciertos · ✗ ${sc.bad} fallos${sc.pend ? ` · ⏳ ${sc.pend} sin contestar` : ''}</div></div>
+      ${ROLE === 'host' ? `<button class="primary big" onclick="A.rRematch()">Jugar otra vez</button><div style="height:8px"></div><button class="big" onclick="A.toSetup()">Volver a ajustes</button>` : ''}
+      <div style="display:flex;justify-content:center;margin-top:14px">${roscoHTML(0, 300, `<div style="font-weight:900;font-size:30px" class="c0">✓ ${sc.ok}</div><div class="muted">✗ ${sc.bad}</div>`)}</div>
+      ${r.ros[0].filter(x => x.track).map(x => `<div class="rv" style="padding:7px 10px;margin:4px 0;font-size:14px"><b>${x.L}</b> ${x.st === 'ok' ? '✅' : x.st === 'bad' ? '❌' : '⏳'} ${esc(cleanTitle(x.track.name))} <span class="muted">— ${esc(x.track.artists)}</span></div>`).join('')}
+    </div>`;
+    return;
+  }
+  const sc = [rScore(0), rScore(1)];
   const title = r.winner == null ? '🤝 ¡Empate!' : `¡Gana ${esc(S.players[r.winner].name)}!`;
   app.innerHTML = `<div class="wrap">
     <div class="win"><div class="t">🏆</div><div class="w ${r.winner != null ? 'c' + r.winner : ''}">${title}</div></div>
@@ -1399,10 +1418,11 @@ function renderSetup() {
     <div class="logo" style="font-size:30px;margin:10px 0 14px">HITSTER<span style="display:inline;font-size:14px;margin-left:8px">CASA</span></div>
     <div class="tabs" style="margin-bottom:10px"><button class="${H ? 'on' : ''}" style="padding:12px;font-size:15px" onclick="A.setGame('hitster')">🎯 Hitster</button><button class="${!H ? 'on' : ''}" style="padding:12px;font-size:15px" onclick="A.setGame('rosco')">🅰️ Rosco musical</button></div>
     ${resume}
-    <div class="box">${rankHTML(g)}</div>
-    ${H ? '' : `<div class="box muted" style="line-height:1.45">Como el rosco de Pasapalabra, pero con canciones. Cada uno tiene su rosco de letras. Suena una canción y hay que decir su <b>título</b>, que empieza por la letra que toca (o la contiene). Si aciertas, sigues; si fallas o dices «pasapalabra», le toca al otro. Las letras pasadas vuelven al final. Gana quien más acierte; si empatáis, quien menos falle.</div>`}
-    <h2>Jugadores</h2>
-    <div class="row"><input type="text" value="${esc(st.names[0])}" onchange="A.setName(0,this.value)" style="border-color:var(--p0)"><input type="text" value="${esc(st.names[1])}" onchange="A.setName(1,this.value)" style="border-color:var(--p1)"></div>
+    ${H || !st.rSolo ? `<div class="box">${rankHTML(g)}</div>` : ''}
+    ${H ? '' : `<h2>Modo</h2><div class="seg2"><button class="${st.rSolo ? 'on' : ''}" onclick="A.setR('rSolo',true)">👤 Yo sola</button><button class="${!st.rSolo ? 'on' : ''}" onclick="A.setR('rSolo',false)">👥 Contra otro</button></div>`}
+    ${H ? '' : st.rSolo ? `<div class="box muted" style="line-height:1.45;margin-top:10px">Un rosco para ti, sin competir y sin ranking. Suena una canción y dices su <b>título</b>, que empieza por la letra que toca (o la contiene). Aciertes o falles, sigues con la siguiente letra; con «pasapalabra» la dejas para la vuelta.</div>` : `<div class="box muted" style="line-height:1.45;margin-top:10px">Como el rosco de Pasapalabra, pero con canciones. Cada uno tiene su rosco de letras. Suena una canción y hay que decir su <b>título</b>, que empieza por la letra que toca (o la contiene). Si aciertas, sigues; si fallas o dices «pasapalabra», le toca al otro. Las letras pasadas vuelven al final. Gana quien más acierte; si empatáis, quien menos falle.</div>`}
+    <h2>${!H && st.rSolo ? 'Jugadora' : 'Jugadores'}</h2>
+    <div class="row"><input type="text" value="${esc(st.names[0])}" onchange="A.setName(0,this.value)" style="border-color:var(--p0)">${!H && st.rSolo ? '' : `<input type="text" value="${esc(st.names[1])}" onchange="A.setName(1,this.value)" style="border-color:var(--p1)">`}</div>
     ${H ? `<div class="row" style="margin-top:8px">
       <label class="muted">Canciones para ganar<input type="number" min="3" max="30" value="${st.target}" onchange="A.setNum('target',this.value)"></label>
       <label class="muted">Fichas de robo<input type="number" min="0" max="5" value="${st.tokens}" onchange="A.setNum('tokens',this.value)"></label>
@@ -1411,7 +1431,7 @@ function renderSetup() {
     <div class="seg2">${clips.map(([s, l]) => `<button class="${st.clip === s ? 'on' : ''}" onclick="A.setClip(${s})">${l}</button>`).join('')}</div>` : `
     <h2>Letras</h2>
     <div class="seg2">${[['mixto', 'Empieza por (si no hay, contiene)'], ['empieza', 'Solo empieza por'], ['contiene', 'Contiene']].map(([k, l]) => `<button class="${(st.rMode || 'mixto') === k ? 'on' : ''}" onclick="A.setR('rMode','${k}')">${l}</button>`).join('')}</div>
-    <h2>Tiempo de cada jugador</h2>
+    <h2>${st.rSolo ? 'Tiempo' : 'Tiempo de cada jugador'}</h2>
     <div class="seg2">${[[120, '2 min'], [180, '3 min'], [300, '5 min'], [0, 'Sin límite']].map(([v, l]) => `<button class="${(st.rTime ?? 180) === v ? 'on' : ''}" onclick="A.setR('rTime',${v})">${l}</button>`).join('')}</div>`}
     <h2>Listas para la partida</h2>
     <div class="chips" id="plchips">${chipsHTML(st)}</div>
