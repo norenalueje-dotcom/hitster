@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#14122b">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Hitster">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>Hitster casa</title>
 <style>
 :root{--bg:#14122b;--panel:#1f1c40;--panel2:#2c2860;--line:#3b3672;--text:#f3f0ff;--muted:#a9a3d6;--p0:#ff5c8a;--p1:#3ad6c7;--gold:#ffd166;--ok:#4ade80;--bad:#f87171}
@@ -124,6 +128,13 @@ summary{cursor:pointer;color:var(--muted);font-size:14px}
 .votes b{color:var(--text)}
 .rvb{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .yin{width:80px !important;padding:7px !important;font-size:13px !important;border-radius:9px !important}
+.tlg{display:flex;flex-wrap:wrap;gap:6px 5px;align-items:stretch}
+.tlg .tc{flex:none;width:78px;min-height:60px;background:var(--panel);border-radius:10px;padding:6px 6px 5px;cursor:pointer;display:flex;flex-direction:column;justify-content:center;text-align:center}
+.tlg:not(.inter) .tc{width:calc((100% - 15px)/4)}
+.tlg .tc .yr{font-weight:900;font-size:19px;color:var(--gold);line-height:1.05}
+.tlg .tc .ti{font-size:10.5px;color:var(--muted);line-height:1.2;margin-top:3px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:break-word;hyphens:auto;-webkit-hyphens:auto}
+.tlg .gp{flex:none;width:30px;min-height:60px;padding:0;border-radius:10px;font-size:15px}
+.tlg .gp.sel,.tlg .gp.st{width:40px}
 </style>
 </head>
 <body>
@@ -732,6 +743,39 @@ const A = {
     else { const p = (myPls || []).find(p => p.id === id); if (p) st.playlists.push({ id: p.id, name: p.name }); }
     saveSetup(st); updatePlUI();
   },
+  async searchPl(q, more) {
+    if (q == null) q = more && plSearch ? plSearch.q : (($('plq') || {}).value || '');
+    q = q.trim(); if (!q) return;
+    if ($('plq')) $('plq').value = q;
+    const off = more && plSearch ? plSearch.offset + 10 : 0;
+    plSearch = more && plSearch ? { ...plSearch, loading: true } : { q, offset: 0, items: [], hasMore: false, loading: true };
+    const el = $('plres'); if (el) el.innerHTML = plSearchHTML();
+    try {
+      const j = await api(`/search?type=playlist&limit=10&offset=${off}&market=from_token&q=${encodeURIComponent(q)}`);
+      const pl = (j && j.playlists) || {};
+      const items = (pl.items || []).filter(Boolean).map(p => ({ id: p.id, name: p.name, owner: p.owner && p.owner.display_name, ownerId: p.owner && p.owner.id,
+        count: (p.items && p.items.total) ?? (p.tracks && p.tracks.total) ?? null, img: p.images && p.images.length ? p.images[p.images.length - 1].url : null }));
+      const seen = new Set(plSearch.items.map(p => p.id));
+      plSearch = { q, offset: off, items: plSearch.items.concat(items.filter(p => !seen.has(p.id))), hasMore: !!pl.next, loading: false };
+    } catch (e) { plSearch.loading = false; handleErr(e); }
+    const el2 = $('plres'); if (el2) el2.innerHTML = plSearchHTML();
+  },
+  async addSearchPl(id) {
+    const st = getSetup();
+    if (st.playlists.some(p => p.id === id)) { st.playlists = st.playlists.filter(p => p.id !== id); saveSetup(st); updatePlUI(); return; }
+    const p = plSearch && plSearch.items.find(x => x.id === id); if (!p) return;
+    try {
+      busy(`Comprobando «${p.name}»…`);
+      const tracks = await loadPlaylistTracks(id).catch(() => []);
+      busy(null);
+      if (!tracks.length) return toast((p.ownerId || '').toLowerCase() === 'spotify'
+        ? 'Spotify no deja leer sus listas oficiales desde apps como esta. Elige una parecida hecha por otra persona, o copia sus canciones a una lista tuya.'
+        : 'Spotify no deja leer las canciones de esta lista. Prueba con otra.', 7000);
+      plCache[id] = tracks;
+      const st2 = getSetup(); st2.playlists.push({ id, name: p.name }); saveSetup(st2);
+      toast(`Añadida: ${p.name} (${tracks.length} canciones)`); updatePlUI();
+    } catch (e) { busy(null); handleErr(e); }
+  },
   removePl(id) { const st = getSetup(); st.playlists = st.playlists.filter(p => p.id !== id); saveSetup(st); updatePlUI(); },
   async addPlLink() {
     const v = $('pllink').value; const id = parsePlaylistId(v);
@@ -1028,10 +1072,10 @@ if (ROLE === 'guest') {
 }
 const app = $('app');
 let myPls = null, plsLoading = false, revTab = 'dudosa', revQ = '';
-let lastScreen = null;
+let lastScreen = null, stealEdit = false;
 function render() {
   const same = lastScreen === screen;
-  const y = window.scrollY, sc = document.querySelector('.scroll'), st = sc ? sc.scrollTop : 0;
+  const y = window.scrollY, scs = [...document.querySelectorAll('.scroll')].map(e => e.scrollTop);
   const keep = {}; let focusId = null;
   for (const id of ['stY', 'fixY']) { const el = $(id); if (el && el.value !== '' && document.activeElement === el) { keep[id] = el.value; focusId = id; } }
   const sheet = document.querySelector('#modal .sheet'), mScroll = sheet ? sheet.scrollTop : 0;
@@ -1042,7 +1086,7 @@ function render() {
   lastScreen = screen;
   if (same) {
     window.scrollTo(0, y);
-    const sc2 = document.querySelector('.scroll'); if (sc2) sc2.scrollTop = st;
+    document.querySelectorAll('.scroll').forEach((e, i) => { if (scs[i] != null) e.scrollTop = scs[i]; });
   }
 }
 function renderInner() {
@@ -1060,6 +1104,19 @@ function renderLogin() {
     <p>Canciones de vuestras listas de Spotify.<br>Colócalas en tu línea del tiempo.<br>Gana quien llegue antes a 10.</p>
     <button class="primary big" onclick="login()">Conectar con Spotify</button>
     <p class="muted" style="margin-top:14px">Hace falta Spotify Premium.</p></div>`;
+}
+const PL_SUGGEST = ['Éxitos España', 'Pop español', 'Años 80', 'Años 90', 'Éxitos 2000', 'Rock español', 'Clásicos del rock', 'Canciones del verano', 'Movida madrileña', 'Eurovisión'];
+let plSearch = null;
+function plRowHTML(p, sel) {
+  const official = (p.ownerId || '').toLowerCase() === 'spotify';
+  return `<button class="pl ${sel.has(p.id) ? 'on' : ''}" data-id="${p.id}" onclick="A.addSearchPl('${p.id}')">${p.img ? `<img src="${esc(p.img)}" alt="">` : '<span class="ph"></span>'}<span class="nm"><div>${esc(p.name)}</div><div class="muted">${p.count != null ? p.count + ' canciones' : ''}${p.owner ? ' · ' + esc(p.owner) : ''}${official ? ' · oficial de Spotify (puede que no se deje leer)' : ''}</div></span><span class="ck">${sel.has(p.id) ? '✓' : ''}</span></button>`;
+}
+function plSearchHTML() {
+  if (!plSearch) return '';
+  if (plSearch.loading && !plSearch.items.length) return '<div class="muted">Buscando…</div>';
+  if (!plSearch.items.length) return '<div class="muted">No he encontrado listas</div>';
+  const sel = new Set(getSetup().playlists.map(p => p.id));
+  return plSearch.items.map(p => plRowHTML(p, sel)).join('') + (plSearch.hasMore ? `<button class="small-link" style="display:block;margin:6px auto" onclick="A.searchPl(null,true)">${plSearch.loading ? 'Buscando…' : 'Ver más'}</button>` : '');
 }
 function chipsHTML(st) {
   return st.playlists.length ? st.playlists.map(p => `<span class="chip">${esc(p.name)} <b onclick="A.removePl('${p.id}')">✕</b></span>`).join('') : '<span class="muted">Ninguna elegida todavía</span>';
@@ -1101,6 +1158,12 @@ function renderSetup() {
     <div class="box">
       <div class="muted" style="margin-bottom:6px">Añadir por enlace (Compartir → Copiar enlace en Spotify)</div>
       <div class="row"><input type="text" id="pllink" placeholder="https://open.spotify.com/playlist/…"><button style="flex:none" onclick="A.addPlLink()">Añadir</button></div>
+    </div>
+    <div class="box">
+      <div class="muted" style="margin-bottom:6px">Buscar listas en Spotify (de cualquiera, no solo tuyas)</div>
+      <div class="row"><input type="text" id="plq" placeholder="Ej.: éxitos españa 90" onkeydown="if(event.key==='Enter')A.searchPl()"><button style="flex:none" onclick="A.searchPl()">Buscar</button></div>
+      <div class="chips" style="margin-top:8px">${PL_SUGGEST.map(q => `<span class="chip" style="cursor:pointer" onclick="A.searchPl('${q}')">${q}</span>`).join('')}</div>
+      <div id="plres" class="scroll" style="margin-top:8px">${plSearchHTML()}</div>
     </div>
     <div class="box"><div class="muted" style="margin-bottom:6px">Tus listas</div>
       <div class="scroll">${myPls == null ? '<div class="muted">Cargando…</div>' : (myPls.length ? myPls.map(p => `<button class="pl ${sel.has(p.id) ? 'on' : ''}" data-id="${p.id}" onclick="A.togglePl('${p.id}')">${p.img ? `<img src="${esc(p.img)}" alt="">` : '<span class="ph"></span>'}<span class="nm"><div>${esc(p.name)}</div><div class="muted">${p.count != null ? p.count + ' canciones' : ''}${p.owner ? ' · ' + esc(p.owner) : ''}</div></span><span class="ck">${sel.has(p.id) ? '✓' : ''}</span></button>`).join('') : '<div class="muted">No hay listas</div>')}</div>
@@ -1165,19 +1228,23 @@ function renderReview() {
     <div id="rvlist">${reviewListHTML()}</div>
   </div>`;
 }
+function gapLabel(cards, g) {
+  if (!cards.length) return 'Aquí';
+  return g === 0 ? `antes de ${cards[0].year}` : g === cards.length ? `después de ${cards[g - 1].year}` : `entre ${cards[g - 1].year} y ${cards[g].year}`;
+}
+/* Compact timeline: all years visible at a glance, gaps are slim slots between the cards */
 function timelineHTML(pi, interactive) {
   const cards = S.players[pi].cards, c = S.cur;
   const sc = `var(--p${1 - S.active})`;
-  let h = '<div class="tl">';
+  let h = `<div class="tlg ${interactive ? 'inter' : ''}">`;
   for (let g = 0; g <= cards.length; g++) {
     if (interactive) {
-      const label = !cards.length ? 'Aquí' : g === 0 ? `Antes de ${cards[0].year}` : g === cards.length ? `Después de ${cards[g - 1].year}` : `Entre ${cards[g - 1].year} y ${cards[g].year}`;
       const isSel = c.gap === g, isSt = c.steal && c.steal.gap === g;
-      h += `<button class="gap ${isSel ? 'sel' : ''} ${isSt ? 'st' : ''}" style="--sc:${sc}" onclick="A.gap(${g})">${isSel ? '🎯 ' : ''}${isSt ? '🎟 ' : ''}${label}</button>`;
+      h += `<button class="gap gp ${isSel ? 'sel' : ''} ${isSt ? 'st' : ''}" style="--sc:${sc}" aria-label="${gapLabel(cards, g)}" onclick="A.gap(${g})">${isSel && isSt ? '🎯🎟' : isSel ? '🎯' : isSt ? '🎟' : '+'}</button>`;
     }
     if (g < cards.length) {
       const k = cards[g];
-      h += `<div class="tcard" onclick="A.cardInfo(${pi},${g})"><div class="yr">${k.year}</div><div><div class="ti">${esc(cleanTitle(k.name))}</div><div class="ar">${esc(k.artists)}</div></div></div>`;
+      h += `<div class="tc" onclick="A.cardInfo(${pi},${g})"><div class="yr">${k.year}</div><div class="ti">${esc(cleanTitle(k.name))}</div></div>`;
     }
   }
   return h + '</div>';
@@ -1196,6 +1263,10 @@ function renderGame() {
   else if (c.gap == null) instr = Pa.cards.length === 1 ? `Turno de ${A_}: ¿antes o después?` : `Turno de ${A_}: ¿dónde va esta canción?`;
   else if (c.steal) instr = `${O_} se juega una ficha 🎟 para robar. ¡A revelar!`;
   else instr = `¿${O_} quiere robar? Si no, revelad.`;
+  if (view === a && S.phase === 'turn' && (c.gap != null || (c.steal && c.steal.gap != null))) {
+    const cs = Pa.cards;
+    instr += `<div class="muted" style="font-size:13.5px;margin-top:4px">${c.gap != null ? `🎯 ${esc(Pa.name)}: <b>${gapLabel(cs, c.gap)}</b>` : ''}${c.gap != null && c.steal ? ' · ' : ''}${c.steal ? `🎟 ${esc(Po.name)}: <b>${gapLabel(cs, c.steal.gap)}</b>${c.steal.year != null ? ` (${c.steal.year})` : ''}` : ''}</div>`;
+  }
   const tabs = `<div class="tabs">${S.players.map((p, i) => `<button class="${view === i ? 'on' : ''} c${i}" onclick="A.view(${i})">Línea de ${esc(p.name)}</button>`).join('')}</div>`;
   const stealLabel = c.steal ? 'Anular robo' : c.stealing ? 'Cancelar' : `Robar ${esc(Po.name)} 🎟${Po.tokens}`;
   app.innerHTML = `<div class="wrap">
@@ -1210,12 +1281,13 @@ function renderGame() {
     </div>
     <div class="instr">${view === a ? instr : `Viendo la línea de <b class="c${view}">${esc(S.players[view].name)}</b>`}</div>
     ${tabs}
-    ${c.steal && S.phase === 'turn' ? `<div class="box" style="border:2px solid var(--p${1 - a});margin-top:12px">
+    ${c.steal && S.phase === 'turn' ? (c.steal.year != null && !stealEdit
+      ? `<div class="box row" style="border:2px solid var(--p${1 - a});margin:10px 0;padding:8px 12px"><span>🎟 <b class="c${1 - a}">${esc(Po.name)}</b> apuesta <b>${c.steal.year}</b></span><button class="small" style="flex:none" onclick="stealEdit=true;render()">Cambiar</button></div>`
+      : `<div class="box" style="border:2px solid var(--p${1 - a});margin:10px 0">
       <b class="c${1 - a}">🎟 ${esc(Po.name)}, ¿qué año exacto?</b>
-      <p class="muted" style="margin:4px 0 8px">Para robar hay que acertar el hueco y el año exacto. Si falla, pierde la ficha.</p>
-      <div class="row"><input type="number" id="stY" inputmode="numeric" placeholder="Año" value="${c.steal.year ?? ''}"><button style="flex:none" class="primary" onclick="A.stealYear($('stY').value)">${c.steal.year != null ? 'Cambiar' : 'Apostar'}</button></div>
-      ${c.steal.year != null ? `<div class="muted" style="margin-top:6px">Apuesta: <b>${c.steal.year}</b></div>` : ''}
-    </div>` : ''}
+      <p class="muted" style="margin:4px 0 8px">Hay que acertar el hueco y el año exacto. Si falla, pierde la ficha.</p>
+      <div class="row"><input type="number" id="stY" inputmode="numeric" placeholder="Año" value="${c.steal.year ?? ''}"><button style="flex:none" class="primary" onclick="stealEdit=false;A.stealYear($('stY').value)">Apostar</button></div>
+    </div>`) : ''}
     ${timelineHTML(view, view === a && S.phase === 'turn')}
     <button class="small-link" style="display:block;margin:14px auto 0" onclick="openHist()">📜 Historial de canciones (${(S.hist || []).length})</button>
   </div>
