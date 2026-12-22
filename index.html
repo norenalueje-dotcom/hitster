@@ -686,7 +686,9 @@ async function startGame(mode) {
     const hist = new Set(LS.get('hy_hist', []));
     const deck = shuffle(deck0).sort((a, b) => (hist.has(a.id) ? 1 : 0) - (hist.has(b.id) ? 1 : 0));
     const room = S && S.room;
-    S = { room, phase: 'turn', players: st.names.map(n => ({ name: n || 'Jugador', cards: [], tokens: st.tokens })), active: Math.floor(Math.random() * 2), target: st.target, deck, pos: 0, cur: null, winner: null };
+    const prevStarter = S && S.starter != null ? S.starter : null;
+    const rematch = pendingRematch && prevStarter != null; pendingRematch = false;
+    S = { room, phase: 'turn', players: st.names.map(n => ({ name: n || 'Jugador', cards: [], tokens: st.tokens })), active: 0, target: st.target, deck, pos: 0, cur: null, winner: null, hist: [] };
     // starting cards: prefer songs whose year is already verified
     for (const pl of S.players) {
       const i = S.deck.findIndex((t, k) => k >= S.pos && playableRec(t));
@@ -696,10 +698,21 @@ async function startGame(mode) {
       const r = yearStore[tr.id] || {};
       pl.cards.push(mkCard(tr, r.year || tr.syear));
     }
+    // who starts: on a rematch, take turns; otherwise the oldest starting song starts
+    const y0 = S.players[0].cards[0].year, y1 = S.players[1].cards[0].year;
+    let msg;
+    if (rematch) { S.starter = 1 - prevStarter; msg = `Revancha: empieza ${S.players[S.starter].name}`; }
+    else {
+      S.starter = y0 === y1 ? Math.floor(Math.random() * 2) : (y0 < y1 ? 0 : 1);
+      msg = `Sorteo: ${S.players[0].name} ${y0} · ${S.players[1].name} ${y1} → empieza ${S.players[S.starter].name}${y0 === y1 ? ' (empate, a suertes)' : ' (año más antiguo)'}`;
+    }
+    S.active = S.starter; S.drawMsg = msg;
     screen = 'game'; viewIdx = null;
+    toast(msg, 6000);
     await nextTurn();
   } catch (e) { busy(null); handleErr(e); }
 }
+let pendingRematch = false;
 async function nextTurn() {
   S.phase = 'turn';
   S.cur = { track: drawTrack(), gap: null, steal: null, stealing: false, bonus: false };
@@ -710,7 +723,7 @@ async function nextTurn() {
 }
 function computeVerdicts() {
   const c = S.cur, cards = S.players[S.active].cards;
-  c.res = fits(cards, c.gap, c.year);
+  c.res = c.steal ? false : fits(cards, c.gap, c.year); // a steal takes the turn: the active player can't win this card
   // the thief only wins with the right gap AND the exact year
   c.stealRes = c.steal ? (c.year != null && c.steal.year === c.year && fits(cards, c.steal.gap, c.year)) : false;
 }
@@ -729,7 +742,27 @@ function boundsLabel(b) {
 function checkWinner() {
   if (S.phase === 'won') return;
   const w = S.players.findIndex(p => p.cards.length >= S.target);
-  if (w >= 0) { S.phase = 'won'; S.winner = w; }
+  if (w >= 0) { S.phase = 'won'; S.winner = w; recordWin(); }
+}
+function getRank() { return ROLE === 'guest' ? (remoteRank || { wins: {}, games: [] }) : LS.get('hy_rank', { wins: {}, games: [] }); }
+function recordWin() {
+  if (ROLE === 'guest' || !S || S.counted || S.winner == null) return;
+  S.counted = true;
+  const R = getRank(); const name = S.players[S.winner].name;
+  R.wins[name] = (R.wins[name] || 0) + 1;
+  R.games.push({ d: Date.now(), w: name, s: S.players.map(p => [p.name, p.cards.length]) });
+  R.games = R.games.slice(-100);
+  LS.set('hy_rank', R);
+}
+function rankHTML() {
+  const R = getRank();
+  const names = S && S.players ? S.players.map(p => p.name) : getSetup().names;
+  const w = names.map(n => R.wins[n] || 0);
+  const last = (R.games || []).filter(g => names.includes(g.w)).slice(-5).reverse();
+  return `<div class="muted" style="margin-bottom:6px">🏆 Ranking de partidas</div>
+    <div style="display:flex;align-items:center;justify-content:center;gap:14px;font-size:30px;font-weight:900">
+      <span class="c0" style="font-size:16px">${esc(names[0])}</span><span class="c0">${w[0]}</span><span class="muted">–</span><span class="c1">${w[1]}</span><span class="c1" style="font-size:16px">${esc(names[1])}</span></div>
+    ${last.length ? `<div class="muted" style="text-align:center;margin-top:6px;font-size:12.5px">Últimas: ${last.map(g => `<b class="c${names.indexOf(g.w)}">${esc(g.w)}</b> ${g.s.map(x => x[1]).join('-')}`).join(' · ')}</div>` : ''}`;
 }
 
 /* ===================== Actions ===================== */
@@ -804,10 +837,9 @@ const A = {
     if (!S || S.phase !== 'turn') return;
     const c = S.cur, O = S.players[1 - S.active];
     if (c.stealing) {
-      if (g === c.gap) return toast('Para robar tiene que ser otro hueco');
       c.steal = { gap: g }; c.stealing = false;
     } else {
-      if (c.steal && g === c.steal.gap) return toast('Ese hueco lo ha cogido el que roba');
+      if (c.steal) return toast('El turno está robado: solo cuenta la apuesta del que roba');
       c.gap = g;
     }
     save(); render();
@@ -848,7 +880,7 @@ const A = {
     yearStore[c.track.id] = { ...r, name: c.track.name, artists: c.track.artists, year: y, conf: 'manual' }; saveStore();
     c.year = y; c.conf = 'manual'; computeVerdicts(); save(); render(); toast('Año guardado para siempre');
   },
-  setRes(v) { S.cur.res = v; save(); render(); },
+  setRes(v) { if (S.cur.steal) return; S.cur.res = v; save(); render(); },
   setStealRes(v) { S.cur.stealRes = v; save(); render(); },
   bonus(v) { S.cur.bonus = v; save(); },
   async confirm() {
@@ -894,7 +926,7 @@ const A = {
       yearStore[h.id] = { ...(yearStore[h.id] || {}), name: h.name, artists: h.artists, year: y, conf: 'manual' }; saveStore();
     }
     if (resOv === true || resOv === false) h.override = resOv;
-    const newRes = h.override != null ? h.override : inBounds(h.b, h.year);
+    const newRes = h.override != null ? h.override : (h.steal ? false : inBounds(h.b, h.year));
     const newSteal = !newRes && !!h.steal && h.steal.year === h.year && inBounds(h.steal.b, h.year);
     const newWinner = newRes ? h.active : (newSteal ? h.steal.player : null);
     // undo the old outcome, apply the new one
@@ -932,6 +964,7 @@ const A = {
   toGame() { screen = 'game'; render(); },
   toReview() { screen = 'review'; render(); },
   endGame() { if (!confirm('¿Terminar la partida?')) return; closeModal(); S = null; LS.del('hy_game'); screen = 'setup'; render(); },
+  resetRank() { if (!confirm('¿Poner el ranking a cero?')) return; LS.del('hy_rank'); render(); },
   resetHist() { if (!confirm('¿Olvidar qué canciones han salido ya?')) return; LS.del('hy_hist'); render(); },
   /* review */
   revTab(t) { revTab = t; render(); },
@@ -960,7 +993,7 @@ const A = {
 const HASH = new URLSearchParams(location.hash.slice(1));
 const ROLE = HASH.get('j') ? 'guest' : 'host';
 if (ROLE === 'guest' && HASH.get('u') && HASH.get('k')) LS.set('hy_sb', { url: HASH.get('u'), key: HASH.get('k') });
-let sbClient = null, chan = null, remoteDev = '', shareLinkTxt = '';
+let sbClient = null, chan = null, remoteDev = '', shareLinkTxt = '', remoteRank = null;
 const online = { status: 'off', code: null, guestSeen: 0, lastState: 0 };
 function loadSupabase() {
   if (window.supabase && window.supabase.createClient) return Promise.resolve();
@@ -1002,12 +1035,12 @@ let syncT;
 function sync() { if (ROLE !== 'host' || !chan || online.status !== 'on') return; clearTimeout(syncT); syncT = setTimeout(syncNow, 80); }
 function syncNow() {
   if (ROLE !== 'host' || !chan || online.status !== 'on') return;
-  try { chan.send({ type: 'broadcast', event: 'state', payload: { S: slimState(), clip: clipSnap(), dev: getSetup().deviceName || '' } }); } catch (e) {}
+  try { chan.send({ type: 'broadcast', event: 'state', payload: { S: slimState(), clip: clipSnap(), dev: getSetup().deviceName || '', rank: LS.get('hy_rank', null) } }); } catch (e) {}
 }
 function applyRemote(p) {
   online.lastState = Date.now();
   const prevTrack = S && S.cur && S.cur.track && S.cur.track.id;
-  S = p.S; remoteDev = p.dev || '';
+  S = p.S; remoteDev = p.dev || ''; remoteRank = p.rank || null;
   if (S && S.cur && S.cur.track && S.cur.track.id !== prevTrack) viewIdx = null;
   const k = p.clip || {};
   clipTotal = k.total || 0; timeUp = !!k.timeUp; playing = !!k.playing;
@@ -1145,6 +1178,7 @@ function renderSetup() {
   app.innerHTML = `<div class="wrap">
     <div class="logo" style="font-size:30px;margin:10px 0 14px">HITSTER<span style="display:inline;font-size:14px;margin-left:8px">CASA</span></div>
     ${resume}
+    <div class="box">${rankHTML()}</div>
     <h2>Jugadores</h2>
     <div class="row"><input type="text" value="${esc(st.names[0])}" onchange="A.setName(0,this.value)" style="border-color:var(--p0)"><input type="text" value="${esc(st.names[1])}" onchange="A.setName(1,this.value)" style="border-color:var(--p1)"></div>
     <div class="row" style="margin-top:8px">
@@ -1177,6 +1211,7 @@ function renderSetup() {
     <div style="text-align:center;margin-top:16px">
       <button class="small-link" onclick="A.resetHist()">Olvidar canciones ya escuchadas (${histN})</button><br>
       <button class="small-link" onclick="A.exportFixes()">Copiar correcciones de años</button> · <button class="small-link" onclick="A.importFixes()">Pegar correcciones</button><br>
+      <button class="small-link" onclick="A.resetRank()">Poner el ranking a cero</button><br>
       <button class="small-link" onclick="logout()">Desconectar Spotify</button>
     </div>
     <p class="muted" style="text-align:center">Música de Spotify · años de MusicBrainz, Wikidata, Apple y Spotify</p>
@@ -1257,16 +1292,16 @@ function renderGame() {
   const view = viewIdx == null ? a : viewIdx;
   const A_ = `<b class="c${a}">${esc(Pa.name)}</b>`, O_ = `<b class="c${1 - a}">${esc(Po.name)}</b>`;
   let instr;
-  if (c.stealing) instr = `${O_}, elige un hueco en la línea de ${esc(Pa.name)} para robar`;
+  if (c.stealing) instr = `${O_}, elige un hueco en la línea de ${esc(Pa.name)} para robarle el turno`;
   else if (c.steal && c.steal.year == null) instr = `${O_}, escribe el año exacto para robar 👇`;
-  else if (c.gap == null && c.steal) instr = `${O_} se juega una ficha 🎟. Turno de ${A_}: ¿dónde va? (o revelad)`;
+  else if (c.steal) instr = `${O_} le roba el turno a ${A_} 🎟 y se juega una ficha. ¡A revelar!`;
   else if (c.gap == null) instr = Pa.cards.length === 1 ? `Turno de ${A_}: ¿antes o después?` : `Turno de ${A_}: ¿dónde va esta canción?`;
-  else if (c.steal) instr = `${O_} se juega una ficha 🎟 para robar. ¡A revelar!`;
   else instr = `¿${O_} quiere robar? Si no, revelad.`;
   if (view === a && S.phase === 'turn' && (c.gap != null || (c.steal && c.steal.gap != null))) {
     const cs = Pa.cards;
     instr += `<div class="muted" style="font-size:13.5px;margin-top:4px">${c.gap != null ? `🎯 ${esc(Pa.name)}: <b>${gapLabel(cs, c.gap)}</b>` : ''}${c.gap != null && c.steal ? ' · ' : ''}${c.steal ? `🎟 ${esc(Po.name)}: <b>${gapLabel(cs, c.steal.gap)}</b>${c.steal.year != null ? ` (${c.steal.year})` : ''}` : ''}</div>`;
   }
+  if (!(S.hist || []).length && S.drawMsg && view === a) instr = `<div class="muted" style="font-size:13.5px;margin-bottom:4px">🎲 ${esc(S.drawMsg)}</div>` + instr;
   const tabs = `<div class="tabs">${S.players.map((p, i) => `<button class="${view === i ? 'on' : ''} c${i}" onclick="A.view(${i})">Línea de ${esc(p.name)}</button>`).join('')}</div>`;
   const stealLabel = c.steal ? 'Anular robo' : c.stealing ? 'Cancelar' : `Robar ${esc(Po.name)} 🎟${Po.tokens}`;
   app.innerHTML = `<div class="wrap">
@@ -1285,7 +1320,7 @@ function renderGame() {
       ? `<div class="box row" style="border:2px solid var(--p${1 - a});margin:10px 0;padding:8px 12px"><span>🎟 <b class="c${1 - a}">${esc(Po.name)}</b> apuesta <b>${c.steal.year}</b></span><button class="small" style="flex:none" onclick="stealEdit=true;render()">Cambiar</button></div>`
       : `<div class="box" style="border:2px solid var(--p${1 - a});margin:10px 0">
       <b class="c${1 - a}">🎟 ${esc(Po.name)}, ¿qué año exacto?</b>
-      <p class="muted" style="margin:4px 0 8px">Hay que acertar el hueco y el año exacto. Si falla, pierde la ficha.</p>
+      <p class="muted" style="margin:4px 0 8px">Al robar, ${esc(Pa.name)} ya no puede ganar esta carta. Hay que acertar el hueco y el año exacto; si falla, pierde la ficha.</p>
       <div class="row"><input type="number" id="stY" inputmode="numeric" placeholder="Año" value="${c.steal.year ?? ''}"><button style="flex:none" class="primary" onclick="stealEdit=false;A.stealYear($('stY').value)">Apostar</button></div>
     </div>`) : ''}
     ${timelineHTML(view, view === a && S.phase === 'turn')}
@@ -1320,7 +1355,7 @@ function renderReveal() {
     <div class="muted" style="margin-top:6px">${esc(src)}</div>
     ${c.conf === 'dudosa' ? (() => { const ys = [...new Set((c.votes || []).map(v => v.y))].sort((x, y) => x - y); return `<div class="outcome" style="font-weight:600"><span class="bdg dud">Dudosa</span> Las fuentes no coinciden.${ys.length > 1 ? ` ¿Cuál es?<div class="rvb" style="justify-content:center;margin-top:8px">${ys.map(y => `<button class="small ${y === c.year ? 'on' : ''}" onclick="A.pickYear(${y})">${y}</button>`).join('')}</div>` : ' Si sabes el año, corrígelo abajo.'}</div>`; })() : ''}
     <details ${c.year == null ? 'open' : ''}><summary>Corregir año</summary><div class="row" style="margin-top:8px"><input type="number" id="fixY" value="${c.year ?? ''}" placeholder="Año"><button style="flex:none" onclick="A.fixYear($('fixY').value)">Guardar</button></div></details>
-    ${verdHTML(Pa.name, 'c' + a, c.res, 'A.setRes')}
+    ${c.steal ? `<div class="verd"><span class="who c${a}">${esc(Pa.name)}</span><span class="muted">turno robado</span></div>` : verdHTML(Pa.name, 'c' + a, c.res, 'A.setRes')}
     ${c.steal ? `<div class="verd"><span class="who c${1 - a}">${esc(Po.name)} (robo)</span><span>dijo <b>${c.steal.year ?? '—'}</b> ${c.stealRes ? '<span class="bdg ok">✓ Acierta</span>' : '<span class="bdg dud">✗ Falla</span>'}</span></div>` : ''}
     <label class="bonus"><input type="checkbox" ${c.bonus ? 'checked' : ''} onchange="A.bonus(this.checked)"> +1 ficha para ${esc(Pa.name)} (acertó título y artista)</label>
     <div class="outcome">${outcome}</div>
@@ -1333,9 +1368,10 @@ function renderWon() {
   app.innerHTML = `<div class="wrap">
     ${topHTML()}
     <div class="win"><div class="t">🏆</div><div class="w c${S.winner}">¡Gana ${esc(w.name)}!</div></div>
-    ${ROLE === 'host' ? `<button class="primary big" onclick="startGame()">Revancha</button>
+    ${ROLE === 'host' ? `<button class="primary big" onclick="pendingRematch=true;startGame()">Revancha (empieza ${esc(S.players[1 - (S.starter ?? 1)].name)})</button>
     <div style="height:8px"></div>
     <button class="big" onclick="A.toSetup()">Cambiar listas o ajustes</button>` : '<p class="muted" style="text-align:center">Esperando a que empiece otra partida…</p>'}
+    <div class="box" style="margin-top:14px">${rankHTML()}</div>
     <button class="small-link" style="display:block;margin:14px auto 0" onclick="openHist()">📜 Historial de canciones (${(S.hist || []).length})</button>
     ${S.players.map((p, i) => `<h2 class="c${i}">Línea de ${esc(p.name)}</h2>${timelineHTML(i, false)}`).join('')}
   </div>`;
@@ -1347,7 +1383,7 @@ function openHist() {
     const who = h.winner == null ? '🗑 Nadie se la quedó' : `➜ Para <b class="c${h.winner}">${esc(S.players[h.winner].name)}</b>`;
     return `<div class="rv">
       <div class="rvh"><div><div class="ti">${esc(cleanTitle(h.name))}</div><div class="ar">${esc(h.artists)}</div></div><span class="bdg man" style="font-size:15px">${h.year ?? '¿?'}</span></div>
-      <div class="votes">#${i + 1} · <b class="c${h.active}">${esc(P.name)}</b>: ${esc(boundsLabel(h.b))} ${h.res ? '✓' : '✗'}${h.override != null ? ' (a mano)' : ''}${T ? ` · <b class="c${h.steal.player}">${esc(T.name)}</b> robó con ${h.steal.year} ${h.stealRes ? '✓' : '✗ (−1 ficha)'}` : ''}</div>
+      <div class="votes">#${i + 1} · <b class="c${h.active}">${esc(P.name)}</b>: ${h.steal && h.override == null ? 'turno robado' : `${esc(boundsLabel(h.b))} ${h.res ? '✓' : '✗'}`}${h.override != null ? ' (a mano)' : ''}${T ? ` · <b class="c${h.steal.player}">${esc(T.name)}</b> robó con ${h.steal.year} ${h.stealRes ? '✓' : '✗ (−1 ficha)'}` : ''}</div>
       <div class="votes">${who}</div>
       <div class="rvb"><input type="number" id="hy_${i}" class="yin" placeholder="Año" value="${h.year ?? ''}"><button class="small" onclick="A.histFix(${i}, $('hy_${i}').value, null)">Corregir año</button>
       <button class="small ${h.res ? 'on' : ''}" onclick="A.histFix(${i}, null, true)">✓ Acierto ${esc(P.name)}</button><button class="small ${!h.res ? 'on' : ''}" onclick="A.histFix(${i}, null, false)">✗ Fallo</button></div>
