@@ -263,13 +263,20 @@ async function api(path, opts = {}, retry = true) {
   const r = await fetch(url, { ...opts, headers });
   if (r.status === 401 && retry) { const t = LS.get('hy_token', null); if (t) { t.exp = 0; LS.set('hy_token', t); } return api(path, opts, false); }
   if (r.status === 429) {
-    const s = +(r.headers.get('Retry-After') || 60);
-    if (retry && s <= 5) { await sleep(s * 1000); return api(path, opts, false); }
+    // Safari can't read Spotify's Retry-After header, so back off more and more on each new 429:
+    // 2 min, 10 min, 30 min, 1 h, 2 h, 4 h… (reset as soon as a call works again)
+    let body = null; try { body = await r.json(); } catch (e) {}
+    const quota = /QUOTA/i.test(JSON.stringify(body || ''));
+    const hdr = +r.headers.get('Retry-After') || 0;
+    const n = (LS.get('hy_429n', 0) || 0) + 1; LS.set('hy_429n', n);
+    const steps = [120, 600, 1800, 3600, 7200, 14400];
+    const s = Math.max(hdr, steps[Math.min(n - 1, steps.length - 1)], quota ? 3600 : 0);
     spBlockedUntil = Date.now() + s * 1000; LS.set('hy_block', spBlockedUntil);
     if (rev.running) rev.stop = true;
     updateBlockBanner();
     throw blockErr();
   }
+  if (LS.get('hy_429n', 0)) LS.del('hy_429n');
   if (r.status === 204 || r.status === 202) return null;
   const txt = await r.text(); let j = null; try { j = txt ? JSON.parse(txt) : null; } catch (e) {}
   if (!r.ok) { const err = new Error((j && j.error && j.error.message) || ('Error ' + r.status)); err.status = r.status; err.retryAfter = r.headers.get('Retry-After'); throw err; }
@@ -278,7 +285,7 @@ async function api(path, opts = {}, retry = true) {
 function spErr(e) {
   if (!e) return 'Error desconocido';
   const m = e.message || '', c = e.status;
-  if (c === 429) return `Spotify ha frenado la app por demasiadas peticiones seguidas (429). Vuelve a funcionar en ${fmtWait(e.retryAfter)}.`;
+  if (c === 429) return `Spotify tiene la app en pausa por demasiadas peticiones (429). La app volverá a probar sola en ${fmtWait(e.retryAfter)}; no hace falta pulsar nada.`;
   if (c === 403) return `Spotify no da permiso (403: ${m}). Suele ser porque la cuenta conectada no está en «User Management» de tu app en developer.spotify.com, o porque no tiene Premium.`;
   if (c === 404) return `Spotify dice que no existe o no se puede leer (404: ${m}). Las listas oficiales de Spotify no se pueden leer desde apps.`;
   if (c === 401) return 'La sesión de Spotify ha caducado (401). Vuelve a conectar.';
@@ -288,9 +295,12 @@ function fmtWait(sec) { sec = +sec || 60; if (sec < 90) return `${Math.ceil(sec)
 function updateBlockBanner() {
   let el = $('blockban');
   const left = Math.ceil((spBlockedUntil - Date.now()) / 1000);
-  if (left <= 0) { if (el) el.remove(); return; }
+  if (left <= 0) {
+    if (el) { el.remove(); if (screen === 'home' && ROLE === 'host') checkSpotify(true); } // one automatic try when the pause ends
+    return;
+  }
   if (!el) { el = document.createElement('div'); el.id = 'blockban'; el.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:45;background:#7a2a12;color:#fff;font-size:13.5px;padding:calc(6px + env(safe-area-inset-top)) 12px 6px;text-align:center'; document.body.appendChild(el); }
-  el.textContent = `⏳ Spotify ha frenado la app un rato (demasiadas peticiones). Vuelve en ${fmtWait(left)}. No hace falta hacer nada.`;
+  el.textContent = `⏳ Spotify tiene la app en pausa por demasiadas peticiones. Próximo intento en ${fmtWait(left)}. No toques nada: cada intento puede alargar la pausa.`;
 }
 setInterval(updateBlockBanner, 5000);
 function logout() { if (!confirm('¿Desconectar Spotify?')) return; LS.del('hy_token'); LS.del('hy_me'); LS.del('hy_mypls'); render(); }
@@ -725,7 +735,7 @@ async function checkSpotify(force) {
 function spBoxHTML() {
   const st = spStatus;
   if (st.state === 'ok') return `<div class="row"><span>🟢 Spotify conectado${st.name ? ` como <b>${esc(st.name)}</b>` : ''}${st.nPl != null ? ` <span class="muted">· ${st.nPl} listas</span>` : ''}</span><button class="small ghost" style="flex:none" onclick="checkSpotify(true)">Comprobar</button></div>`;
-  if (st.state === 'err') return `<div>🟠 Spotify no responde: <span class="muted">${esc(st.msg)}</span></div><div class="row" style="margin-top:8px"><button class="small" onclick="checkSpotify(true)">Reintentar</button><button class="small primary" onclick="login()">Volver a conectar</button></div>`;
+  if (st.state === 'err') return `<div>🟠 Spotify no responde: <span class="muted">${esc(st.msg)}</span></div>${Date.now() < spBlockedUntil ? '' : `<div class="row" style="margin-top:8px"><button class="small" onclick="checkSpotify(true)">Reintentar</button><button class="small primary" onclick="login()">Volver a conectar</button></div>`}`;
   return '<div class="muted">Comprobando Spotify…</div>';
 }
 function updateSpBox() { const el = $('spbox'); if (el) el.innerHTML = spBoxHTML(); }
