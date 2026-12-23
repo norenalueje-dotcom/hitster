@@ -252,14 +252,24 @@ async function getToken() {
     throw new Error('No hay conexión con Spotify ahora mismo. Revisa el wifi y vuelve a intentarlo.');
   }
 }
+let spBlockedUntil = LS.get('hy_block', 0) || 0;
+function blockErr() { const e = new Error('Spotify en pausa'); e.status = 429; e.retryAfter = Math.max(1, Math.ceil((spBlockedUntil - Date.now()) / 1000)); return e; }
 async function api(path, opts = {}, retry = true) {
   const url = path.startsWith('http') ? path : API + path;
+  if (Date.now() < spBlockedUntil) throw blockErr(); // don't make the block longer by insisting
   const tok = await getToken();
   const headers = { Authorization: 'Bearer ' + tok };
   if (opts.body) headers['Content-Type'] = 'application/json';
   const r = await fetch(url, { ...opts, headers });
   if (r.status === 401 && retry) { const t = LS.get('hy_token', null); if (t) { t.exp = 0; LS.set('hy_token', t); } return api(path, opts, false); }
-  if (r.status === 429 && retry) { const s = +(r.headers.get('Retry-After') || 3); await sleep(Math.min(s, 15) * 1000); return api(path, opts, false); }
+  if (r.status === 429) {
+    const s = +(r.headers.get('Retry-After') || 60);
+    if (retry && s <= 5) { await sleep(s * 1000); return api(path, opts, false); }
+    spBlockedUntil = Date.now() + s * 1000; LS.set('hy_block', spBlockedUntil);
+    if (rev.running) rev.stop = true;
+    updateBlockBanner();
+    throw blockErr();
+  }
   if (r.status === 204 || r.status === 202) return null;
   const txt = await r.text(); let j = null; try { j = txt ? JSON.parse(txt) : null; } catch (e) {}
   if (!r.ok) { const err = new Error((j && j.error && j.error.message) || ('Error ' + r.status)); err.status = r.status; err.retryAfter = r.headers.get('Retry-After'); throw err; }
@@ -268,13 +278,22 @@ async function api(path, opts = {}, retry = true) {
 function spErr(e) {
   if (!e) return 'Error desconocido';
   const m = e.message || '', c = e.status;
-  if (c === 429) return `Spotify ha frenado la app por demasiadas peticiones seguidas (429). Espera ${e.retryAfter ? Math.ceil(e.retryAfter / 60) + ' min' : 'unos minutos'} y vuelve a probar.`;
+  if (c === 429) return `Spotify ha frenado la app por demasiadas peticiones seguidas (429). Vuelve a funcionar en ${fmtWait(e.retryAfter)}.`;
   if (c === 403) return `Spotify no da permiso (403: ${m}). Suele ser porque la cuenta conectada no está en «User Management» de tu app en developer.spotify.com, o porque no tiene Premium.`;
   if (c === 404) return `Spotify dice que no existe o no se puede leer (404: ${m}). Las listas oficiales de Spotify no se pueden leer desde apps.`;
   if (c === 401) return 'La sesión de Spotify ha caducado (401). Vuelve a conectar.';
   return c ? `${m} (${c})` : m;
 }
-function logout() { if (!confirm('¿Desconectar Spotify?')) return; LS.del('hy_token'); render(); }
+function fmtWait(sec) { sec = +sec || 60; if (sec < 90) return `${Math.ceil(sec)} s`; if (sec < 5400) return `${Math.ceil(sec / 60)} min`; return `${Math.round(sec / 3600)} h`; }
+function updateBlockBanner() {
+  let el = $('blockban');
+  const left = Math.ceil((spBlockedUntil - Date.now()) / 1000);
+  if (left <= 0) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement('div'); el.id = 'blockban'; el.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:45;background:#7a2a12;color:#fff;font-size:13.5px;padding:calc(6px + env(safe-area-inset-top)) 12px 6px;text-align:center'; document.body.appendChild(el); }
+  el.textContent = `⏳ Spotify ha frenado la app un rato (demasiadas peticiones). Vuelve en ${fmtWait(left)}. No hace falta hacer nada.`;
+}
+setInterval(updateBlockBanner, 5000);
+function logout() { if (!confirm('¿Desconectar Spotify?')) return; LS.del('hy_token'); LS.del('hy_me'); LS.del('hy_mypls'); render(); }
 
 /* ===================== Setup storage ===================== */
 const DEFAULT_SETUP = { names: ['Norena', 'Jaime'], playlists: [], target: 10, tokens: 2, clip: 60, deviceId: null, deviceName: null, deviceKind: null };
@@ -283,6 +302,13 @@ function saveSetup(s) { LS.set('hy_setup', s); }
 
 /* ===================== Spotify data ===================== */
 async function loadMyPlaylists() {
+  const c = LS.get('hy_mypls', null);
+  if (c && Date.now() - c.at < 10 * 60e3) return c.list;
+  const list = await loadMyPlaylistsNet();
+  LS.set('hy_mypls', { at: Date.now(), list });
+  return list;
+}
+async function loadMyPlaylistsNet() {
   let url = '/me/playlists?limit=50', out = [];
   while (url && out.length < 500) {
     const j = await api(url);
@@ -337,15 +363,24 @@ async function loadPlaylistTracks(id) {
 }
 const plCache = {};
 let selTracks = null;
+async function cachedPlaylist(id, check) {
+  if (plCache[id] && !check) return plCache[id];
+  const saved = LS.get('hy_pl_' + id, null);
+  let snap = null;
+  if (saved && (!check || Date.now() - saved.at < 6 * 3600e3)) { plCache[id] = saved.tracks; return saved.tracks; }
+  try { const m = await api(`/playlists/${id}?fields=snapshot_id`); snap = m && m.snapshot_id; } catch (e) { if (e.message === 'nologin' || e.status === 429) { if (saved) return (plCache[id] = saved.tracks); throw e; } }
+  if (saved && snap && saved.snap === snap) { saved.at = Date.now(); LS.set('hy_pl_' + id, saved); return (plCache[id] = saved.tracks); }
+  const tracks = await loadPlaylistTracks(id);
+  plCache[id] = tracks; LS.set('hy_pl_' + id, { snap, at: Date.now(), tracks });
+  return tracks;
+}
 async function getSelectedTracks(force) {
   const st = getSetup(); const key = st.playlists.map(p => p.id).join(',');
   if (selTracks && selTracks.key === key && !force) return selTracks.list;
   let all = [];
   for (const p of st.playlists) {
-    try {
-      if (!plCache[p.id] || force) plCache[p.id] = await loadPlaylistTracks(p.id);
-      all.push(...plCache[p.id]);
-    } catch (e) { if (e.message === 'nologin') throw e; toast(`No pude leer «${p.name}»: ${e.message}`, 5000); }
+    try { all.push(...await cachedPlaylist(p.id, force)); }
+    catch (e) { if (e.message === 'nologin') throw e; toast(`No pude leer «${p.name}»: ${spErr(e)}`, 6000); }
   }
   const seen = new Set(), list = [];
   for (const t of all) {
@@ -377,7 +412,7 @@ function yearOf(d) { const y = parseInt(String(d || '').slice(0, 4)); return y >
 function minYear(arr) { const v = arr.map(x => typeof x === 'number' ? x : yearOf(x)).filter(y => y && y >= 1900 && y <= THIS_YEAR + 1); return v.length ? Math.min(...v) : null; }
 function artistMatch(n, a) { if (!n || !a) return false; if (n === a) return true; return n.length >= 4 && a.length >= 4 && (n.includes(a) || a.includes(n)); }
 const lq = s => (s || '').replace(/["\\]/g, ' ');
-const qMB = makeQueue(1150), qWD = makeQueue(400), qIT = makeQueue(3200), qSP = makeQueue(250);
+const qMB = makeQueue(1150), qWD = makeQueue(400), qIT = makeQueue(3200), qSP = makeQueue(1500);
 
 async function srcMB(tr, ctx) {
   const ys = [];
@@ -489,7 +524,7 @@ async function runReview(recheck) {
         rev.done++; renderRevBox();
       }
     };
-    await Promise.all([worker(), worker(), worker()]);
+    await Promise.all([worker(), worker()]);
     LS.set('hy_y2', yearStore);
     if (!rev.stop) toast('Revisión terminada');
   } catch (e) { rev.stop = true; handleErr(e); }
@@ -542,13 +577,13 @@ async function hush() {
   if (u) {
     try {
       await api('/me/player/play' + devQS(), { method: 'PUT', body: JSON.stringify({ uris: [u], position_ms: 0 }) });
-      api('/me/player/repeat?state=track' + devAmp(), { method: 'PUT' }).catch(() => {});
+      if (repeatState !== 'track') { repeatState = 'track'; api('/me/player/repeat?state=track' + devAmp(), { method: 'PUT' }).catch(() => { repeatState = null; }); }
       return;
     } catch (e) {}
   }
   try { await api('/me/player/pause' + devQS(), { method: 'PUT' }); } catch (e) {}
 }
-let songPos = 0, songStartAt = 0;
+let songPos = 0, songStartAt = 0, repeatState = null;
 function curPos() { return playing ? songPos + (Date.now() - songStartAt) : songPos; }
 async function playSong(posMs) {
   const body = JSON.stringify({ uris: [S.cur.track.uri], position_ms: posMs });
@@ -561,7 +596,7 @@ async function playSong(posMs) {
     await sleep(800);
     await api('/me/player/play' + devQS(), { method: 'PUT', body });
   }
-  api('/me/player/repeat?state=off' + devAmp(), { method: 'PUT' }).catch(() => {});
+  if (repeatState !== 'off') { repeatState = 'off'; api('/me/player/repeat?state=off' + devAmp(), { method: 'PUT' }).catch(() => { repeatState = null; }); }
   songPos = posMs; songStartAt = Date.now(); playing = true; playedOnce = true;
 }
 function fmt(ms) { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
@@ -674,11 +709,12 @@ let screen = S && !(S.phase === 'won' || (S.mode === 'rosco' && S.r && S.r.phase
 const IS_STANDALONE = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
 let spStatus = { state: 'idle', at: 0 };
 async function checkSpotify(force) {
-  if (!force && spStatus.state !== 'idle' && Date.now() - spStatus.at < 60000) return;
+  if (!force && spStatus.state !== 'idle' && Date.now() - spStatus.at < 10 * 60e3) return;
   spStatus = { state: 'checking', at: Date.now() }; updateSpBox();
   try {
     let name = null;
-    try { const me = await api('/me'); name = me && (me.display_name || me.id); } catch (e) { if (e.message === 'nologin') throw e; }
+    name = LS.get('hy_me', null);
+    if (!name) { try { const me = await api('/me'); name = me && (me.display_name || me.id); if (name) LS.set('hy_me', name); } catch (e) { if (e.message === 'nologin' || e.status === 429) throw e; } }
     const pl = await api('/me/playlists?limit=1');
     spStatus = { state: 'ok', name, nPl: pl && pl.total, at: Date.now() };
   } catch (e) {
@@ -864,7 +900,7 @@ const A = {
       if (!tracks.length) return toast((p.ownerId || '').toLowerCase() === 'spotify'
         ? 'Spotify no deja leer sus listas oficiales desde apps como esta. Elige una parecida hecha por otra persona, o copia sus canciones a una lista tuya.'
         : (err ? 'No se pudo leer: ' + spErr(err) : 'Esta lista no tiene canciones que se puedan reproducir.'), 9000);
-      plCache[id] = tracks;
+      plCache[id] = tracks; LS.set('hy_pl_' + id, { snap: null, at: Date.now(), tracks });
       const st2 = getSetup(); st2.playlists.push({ id, name: p.name }); saveSetup(st2);
       toast(`Añadida: ${p.name} (${tracks.length} canciones)`); updatePlUI();
     } catch (e) { busy(null); handleErr(e); }
@@ -881,7 +917,7 @@ const A = {
       try { tracks = await loadPlaylistTracks(id); } catch (e) { if (e.message === 'nologin') throw e; err = e; }
       busy(null);
       if (!tracks.length) return toast(err ? 'No se pudo leer: ' + spErr(err) : 'Esa lista no tiene canciones que se puedan reproducir.', 9000);
-      plCache[id] = tracks;
+      plCache[id] = tracks; LS.set('hy_pl_' + id, { snap: null, at: Date.now(), tracks });
       st.playlists.push({ id: p.id, name: p.name }); saveSetup(st); toast(`Añadida: ${p.name} (${tracks.length} canciones)`); render();
     } catch (e) { busy(null); handleErr(e); }
   },
@@ -1512,7 +1548,7 @@ function renderSetup() {
       <div id="plres" class="scroll" style="margin-top:8px">${plSearchHTML()}</div>
     </div>
     <div class="box"><div class="muted" style="margin-bottom:6px">Tus listas</div>
-      <div class="scroll">${myPls == null ? '<div class="muted">Cargando…</div>' : (plsError ? `<div style="color:var(--bad)">⚠️ No he podido cargar tus listas: ${esc(plsError)}</div><button class="small" style="margin-top:8px" onclick="myPls=null;render()">Reintentar</button>` : myPls.length ? myPls.map(p => `<button class="pl ${sel.has(p.id) ? 'on' : ''}" data-id="${p.id}" onclick="A.togglePl('${p.id}')">${p.img ? `<img src="${esc(p.img)}" alt="">` : '<span class="ph"></span>'}<span class="nm"><div>${esc(p.name)}</div><div class="muted">${p.count != null ? p.count + ' canciones' : ''}${p.owner ? ' · ' + esc(p.owner) : ''}</div></span><span class="ck">${sel.has(p.id) ? '✓' : ''}</span></button>`).join('') : '<div class="muted">No hay listas</div>')}</div>
+      <div class="scroll">${myPls == null ? '<div class="muted">Cargando…</div>' : (plsError ? `<div style="color:var(--bad)">⚠️ No he podido cargar tus listas: ${esc(plsError)}</div><button class="small" style="margin-top:8px" onclick="LS.del('hy_mypls');myPls=null;render()">Reintentar</button>` : myPls.length ? myPls.map(p => `<button class="pl ${sel.has(p.id) ? 'on' : ''}" data-id="${p.id}" onclick="A.togglePl('${p.id}')">${p.img ? `<img src="${esc(p.img)}" alt="">` : '<span class="ph"></span>'}<span class="nm"><div>${esc(p.name)}</div><div class="muted">${p.count != null ? p.count + ' canciones' : ''}${p.owner ? ' · ' + esc(p.owner) : ''}</div></span><span class="ck">${sel.has(p.id) ? '✓' : ''}</span></button>`).join('') : '<div class="muted">No hay listas</div>')}</div>
     </div>
     ${H ? `<h2>Años de las canciones</h2>
     <div class="box" id="revbox">${revBoxHTML()}</div>` : ''}
@@ -1714,6 +1750,7 @@ if (S && S.phase === 'reveal' && S.cur && (S.cur.loading || S.cur.loadingYear)) 
     connectRoom(HASH.get('j')).catch(e => { toast(e.message, 6000); });
     return;
   }
+  updateBlockBanner();
   if (S && S.mode === 'rosco' && S.r && S.r.running) rRunStart = Date.now();
   await handleRedirect(); render();
   if (S && S.room && LS.get('hy_sb', null)) connectRoom(S.room).catch(() => {});
